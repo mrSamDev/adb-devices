@@ -11,11 +11,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import stat
 from functools import partial
 from pathlib import Path
 from typing import ClassVar, Final, Self
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from devicefarm.adb.parsers import ADB_SERIAL
 from devicefarm.contracts.errors import AdbCommandFailed, AdbTimeout, DeviceFarmError
@@ -30,6 +31,7 @@ MAX_DENSITY_DPI: Final = 800
 MAX_FONT_SCALE: Final = 3.0
 _MAX_JOURNAL_BYTES: Final = 64 * 1024
 _JOURNAL_SUFFIX: Final = ".json"
+_DIRECTORY_MODE: Final = 0o700
 
 
 class DisplayRestoreError(DeviceFarmError):
@@ -62,6 +64,19 @@ class _Journal(BaseModel):
     serial: str = Field(pattern=ADB_SERIAL.pattern)
     original: DisplaySettings
 
+    @model_validator(mode="after")
+    def _replayable(self) -> Self:
+        """Journals are replayed onto a phone, so they get the limits of a fresh change."""
+        original = self.original
+        size, density = original.override_size, original.override_density
+        if size is not None and max(size.width, size.height) > MAX_SIDE_PX:
+            raise ValueError(f"journaled display size exceeds {MAX_SIDE_PX} pixels")
+        if density is not None and not MIN_DENSITY_DPI <= density <= MAX_DENSITY_DPI:
+            raise ValueError(f"journaled density is outside {MIN_DENSITY_DPI}-{MAX_DENSITY_DPI}")
+        if original.font_scale > MAX_FONT_SCALE:
+            raise ValueError(f"journaled font scale exceeds {MAX_FONT_SCALE}")
+        return self
+
 
 class DisplayGuard:
     """Applies display overrides with a durable record of how to undo them."""
@@ -78,7 +93,7 @@ class DisplayGuard:
         earlier ones stay applied; the caller's release path still calls `restore`.
         """
         path = self._journal_path(serial)
-        if await asyncio.to_thread(self._read, path) is None:
+        if await self._load(path) is None:
             original = await self._adb.display_settings(serial)
             await asyncio.to_thread(self._write, path, _Journal(serial=serial, original=original))
         if change.size is not None:
@@ -96,14 +111,7 @@ class DisplayGuard:
                 unreadable. The journal stays so a later call retries.
         """
         path = self._journal_path(serial)
-        try:
-            journal = await asyncio.to_thread(self._read, path)
-        except (OSError, ValidationError) as err:
-            raise DisplayRestoreError(
-                f"display journal {path.name} for {serial} is unreadable; reset the phone "
-                "with `wm size reset`, `wm density reset` and the font scale by hand",
-                {"serial": serial},
-            ) from err
+        journal = await self._load(path)
         if journal is not None:
             await self._restore(journal, path)
 
@@ -119,16 +127,17 @@ class DisplayGuard:
             DisplayRestoreError: At least one journal could not be restored; the message
                 names each failing journal file.
         """
+        await asyncio.to_thread(self._secure_directory, False)
         paths = await asyncio.to_thread(self._journal_paths)
         restored: list[AdbSerial] = []
         failures: list[str] = []
         for path in paths:
             try:
-                journal = await asyncio.to_thread(self._read, path)
+                journal = await self._load(path)
                 if journal is not None:
                     await self._restore(journal, path)
                     restored.append(AdbSerial(journal.serial))
-            except (OSError, ValidationError, DisplayRestoreError):
+            except DisplayRestoreError:
                 failures.append(path.name)
         if failures:
             raise DisplayRestoreError(
@@ -137,6 +146,17 @@ class DisplayGuard:
                 {"failed": len(failures), "restored": len(restored)},
             )
         return sorted(restored)
+
+    async def _load(self, path: Path) -> _Journal | None:
+        try:
+            return await asyncio.to_thread(self._read, path)
+        except (OSError, ValueError) as err:
+            raise DisplayRestoreError(
+                f"display journal {path.name} is unreadable or invalid ({err}); reset the phone "
+                "with `wm size reset`, `wm density reset` and the font scale by hand, then "
+                "remove the journal",
+                {"journal": path.name},
+            ) from err
 
     async def _restore(self, journal: _Journal, path: Path) -> None:
         serial, original = AdbSerial(journal.serial), journal.original
@@ -163,11 +183,13 @@ class DisplayGuard:
         return self._journal_dir / f"{digest}{_JOURNAL_SUFFIX}"
 
     def _journal_paths(self) -> list[Path]:
-        if not self._journal_dir.is_dir():
+        if not self._secure_directory(create=False):
             return []
         return sorted(self._journal_dir.glob(f"*{_JOURNAL_SUFFIX}"))
 
     def _read(self, path: Path) -> _Journal | None:
+        if not self._secure_directory(create=False):
+            return None
         try:
             descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         except FileNotFoundError:
@@ -176,10 +198,13 @@ class DisplayGuard:
             content = stream.read(_MAX_JOURNAL_BYTES + 1)
         if len(content) > _MAX_JOURNAL_BYTES:
             raise OSError(f"display journal {path.name} is larger than {_MAX_JOURNAL_BYTES} bytes")
-        return _Journal.model_validate_json(content)
+        journal = _Journal.model_validate_json(content)
+        if self._journal_path(AdbSerial(journal.serial)) != path:
+            raise ValueError(f"journal {path.name} belongs to a different serial")
+        return journal
 
     def _write(self, path: Path, journal: _Journal) -> None:
-        self._journal_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._secure_directory(create=True)
         staging = path.with_suffix(".tmp")
         staging.unlink(missing_ok=True)
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
@@ -188,3 +213,35 @@ class DisplayGuard:
             stream.flush()
             os.fsync(stream.fileno())
         staging.replace(path)
+        directory = os.open(self._journal_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+    def _secure_directory(self, create: bool) -> bool:
+        """Return whether the journal directory exists, after checking it is ours alone.
+
+        `mkdir(mode=...)` says nothing about a directory that already exists, and a
+        symlink or a group-writable directory would let another user plant journals.
+        """
+        directory = self._journal_dir
+        if create and not os.path.lexists(directory):
+            directory.mkdir(parents=True, exist_ok=True)
+            directory.chmod(_DIRECTORY_MODE)
+        try:
+            status = directory.lstat()
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(status.st_mode) or not stat.S_ISDIR(status.st_mode):
+            raise DisplayRestoreError(
+                f"display journal path {directory} is a symlink or not a directory; remove it",
+                {"journal_dir": str(directory)},
+            )
+        if status.st_uid != os.getuid() or stat.S_IMODE(status.st_mode) != _DIRECTORY_MODE:
+            raise DisplayRestoreError(
+                f"display journal directory {directory} must be owned by the farm user with "
+                f"mode 0o700, found uid {status.st_uid} mode {oct(stat.S_IMODE(status.st_mode))}",
+                {"journal_dir": str(directory)},
+            )
+        return True
