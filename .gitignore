@@ -1,0 +1,26 @@
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.hypothesis/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# never commit secrets or device data
+.env
+.env.*
+secrets/
+*.keystore
+*.jks
+adbkey*
+
+# artifacts live outside worktrees, but guard anyway
+artifacts/
+*.apk
+*.aab
+.claude/settings.local.json

@@ -1,0 +1,34 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - uses: astral-sh/setup-uv@v4
+        with: {python-version: "3.12", enable-cache: true}
+      - run: uv sync --all-groups --locked
+      - name: pre-commit (all files)
+        env:
+          SKIP: no-commit-to-branch,wp-ownership
+        run: uv run pre-commit run --all-files --show-diff-on-failure
+      - name: WP ownership of changed files
+        if: github.event_name == 'pull_request'
+        env:
+          DF_WP: ""
+        run: |
+          git diff --name-only "origin/${{ github.base_ref }}...HEAD" \
+            | xargs -r env BRANCH="${{ github.head_ref }}" \
+              sh -c 'DF_WP=$(echo "$BRANCH" | sed -nE "s#^wp/([0-9]{2})-.*#\1#p; s#^architect/.*#01#p") python3 tools/wp_guard.py "$@"' _
+      - run: uv run mypy
+      - run: uv run pytest -m "not hardware" --cov --cov-report=term-missing
+      - run: uv run pip-audit

@@ -1,0 +1,33 @@
+{
+  "_comment": "Single source of truth for which paths each work package may edit. Used by tools/wp_guard.py (Claude hook + pre-commit). Paths are repo-relative prefixes; a trailing / means a directory. Edit only via an Architect PR.",
+  "always_allowed": [
+    "tests/",
+    "docs/reports/WP-{NN}.md",
+    "pyproject.toml",
+    "uv.lock"
+  ],
+  "frozen": ["src/devicefarm/contracts/"],
+  "frozen_unless_wp": ["01"],
+  "unrestricted_wps": ["01"],
+  "external_wps": ["13"],
+  "wps": {
+    "00": {"name": "environment-spike", "owns": ["spike/"]},
+    "01": {"name": "foundation", "owns": ["src/devicefarm/contracts/", "src/devicefarm/testing/fakes/"]},
+    "02": {"name": "native-sample-app", "owns": ["samples/android-native/"]},
+    "03": {"name": "discovery", "owns": ["src/devicefarm/adb/", "src/devicefarm/discovery/"]},
+    "04": {"name": "scheduler", "owns": ["src/devicefarm/scheduling/"]},
+    "05": {"name": "ui-automation", "owns": ["src/devicefarm/automation/", "src/devicefarm/diagnostics/screenshots.py"]},
+    "06": {"name": "build", "owns": ["src/devicefarm/build/", "docker/gradle/"]},
+    "07": {"name": "maui-provider", "owns": ["src/devicefarm/providers/maui/", "docker/maui/"]},
+    "08": {"name": "mcp", "owns": ["src/devicefarm/mcp/"]},
+    "09": {"name": "rest-api", "owns": ["src/devicefarm/api/", "src/devicefarm/jobs/", "src/devicefarm/security/auth.py"]},
+    "10": {"name": "diagnostics", "owns": ["src/devicefarm/diagnostics/", "src/devicefarm/artifacts/"], "excludes": ["src/devicefarm/diagnostics/screenshots.py"]},
+    "11": {"name": "navigation", "owns": ["src/devicefarm/navigation/", "src/devicefarm/scenarios/"]},
+    "12": {"name": "maui-adapter", "owns": ["src/devicefarm/adapters/maui/", "src/devicefarm/inspectors/webview/", "src/devicefarm/hooks/maui/"]},
+    "13": {"name": "ticket-to-fix", "owns": []},
+    "14": {"name": "hardening", "owns": ["src/devicefarm/recovery/", "tests/fault/"]},
+    "15": {"name": "react-native", "owns": ["src/devicefarm/providers/react_native/", "src/devicefarm/adapters/react_native/", "samples/react-native/"]},
+    "16": {"name": "flutter", "owns": ["src/devicefarm/providers/flutter/", "src/devicefarm/adapters/flutter/", "samples/flutter/"]},
+    "17": {"name": "release", "owns": ["README.md", "LICENSE", "CONTRIBUTING.md", "SECURITY.md", "docs/", ".github/"]}
+  }
+}
