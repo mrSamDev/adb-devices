@@ -8,8 +8,8 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from devicefarm.contracts import errors, models, protocols
-from devicefarm.contracts.ids import BuildId
-from devicefarm.contracts.states import ArtifactKind
+from devicefarm.contracts.ids import AdbSerial, BuildId
+from devicefarm.contracts.states import AdbConnectionState, ArtifactKind, Framework
 
 pytestmark = pytest.mark.unit
 
@@ -107,3 +107,57 @@ def test_no_protocol_method_accepts_a_raw_command() -> None:
             params = set(inspect.signature(member).parameters)
             assert not params & forbidden, f"{proto.__name__}.{name} takes {params & forbidden}"
             assert "shell" not in name, f"{proto.__name__}.{name}"
+
+
+@pytest.mark.parametrize("host", ["-s", "--tcpip", "host name", "a;b", ""])
+def test_adb_address_host_cannot_be_an_option_or_contain_separators(host: str) -> None:
+    with pytest.raises(ValidationError, match="string_pattern_mismatch"):
+        models.AdbAddress(host=host, port=5555)
+
+
+@pytest.mark.parametrize("port", [0, 65536])
+def test_ports_are_bounded(port: int) -> None:
+    with pytest.raises(ValidationError):
+        models.AdbAddress(host="192.168.1.2", port=port)
+    with pytest.raises(ValidationError):
+        models.MdnsService(name="n", service_type="_adb._tcp", host="h", port=port)
+
+
+def test_adb_address_accepts_ipv4_and_hostnames() -> None:
+    assert models.AdbAddress(host="192.168.50.21", port=37145).port == 37145
+    assert models.AdbAddress(host="pixel-7.lan", port=1).host == "pixel-7.lan"
+
+
+@pytest.mark.parametrize("level", [-1, 101])
+def test_battery_level_is_a_percentage(level: int) -> None:
+    with pytest.raises(ValidationError):
+        models.BatteryStatus(level_percent=level, charging=False)
+
+
+def test_display_settings_reject_zero_values() -> None:
+    size = models.DisplaySize(width=1080, height=2400)
+    with pytest.raises(ValidationError):
+        models.DisplaySettings(physical_size=size, physical_density=420, font_scale=0)
+    with pytest.raises(ValidationError):
+        models.DisplaySize(width=0, height=2400)
+
+
+def test_device_info_requires_only_serial_and_state() -> None:
+    info = models.DeviceInfo(
+        serial=AdbSerial("SYNTHREDMI0001"), state=AdbConnectionState.UNAUTHORIZED
+    )
+    assert (info.model, info.transport_id) == (None, None)
+    with pytest.raises(ValidationError):
+        models.DeviceInfo.model_validate({"serial": "x", "state": "recovery"})
+
+
+def test_build_manifest_requires_full_checksum() -> None:
+    with pytest.raises(ValidationError, match="string_pattern_mismatch"):
+        models.BuildManifest(
+            build_id=BuildId("b-1"),
+            commit_sha=SHA,
+            framework=Framework.MAUI,
+            package_id="org.example.app",
+            apk_sha256="abc",
+            toolchain={},
+        )

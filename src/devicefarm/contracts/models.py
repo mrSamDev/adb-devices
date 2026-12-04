@@ -3,15 +3,105 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Annotated
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt
 
-from devicefarm.contracts.ids import ArtifactId, BuildId, SessionId
-from devicefarm.contracts.states import ArtifactKind
+from devicefarm.contracts.ids import AdbSerial, ArtifactId, BuildId, DeviceId, SessionId
+from devicefarm.contracts.states import (
+    AdbConnectionState,
+    ArtifactKind,
+    DeviceHealth,
+    DeviceStatus,
+    Framework,
+)
+
+type CommitSha = Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")]
+type Port = Annotated[int, Field(ge=1, le=65535)]
 
 
 class _Contract(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class AdbAddress(_Contract):
+    """Wireless-debugging endpoint.
+
+    The host must start alphanumeric, so it can never be read as an adb flag.
+    """
+
+    host: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9.:\-]*$")
+    port: Port
+
+
+class MdnsService(_Contract):
+    """One entry of `adb mdns services`; parsed by WP03 from a recording."""
+
+    name: str
+    service_type: str
+    host: str
+    port: Port
+
+
+class DeviceInfo(_Contract):
+    """One line of `adb devices -l`. Only serial and state are always present."""
+
+    serial: AdbSerial
+    state: AdbConnectionState
+    product: str | None = None
+    model: str | None = None
+    device: str | None = None
+    usb: str | None = None
+    transport_id: int | None = None
+
+
+class BatteryStatus(_Contract):
+    """Battery probe used for health and scheduling score."""
+
+    level_percent: Annotated[int, Field(ge=0, le=100)]
+    charging: bool
+    temperature_c: float | None = None
+
+
+class DisplaySize(_Contract):
+    """Width and height in physical pixels."""
+
+    width: PositiveInt
+    height: PositiveInt
+
+
+class DisplaySettings(_Contract):
+    """Physical values plus any override, so a session can restore what it found."""
+
+    physical_size: DisplaySize
+    override_size: DisplaySize | None = None
+    physical_density: PositiveInt
+    override_density: PositiveInt | None = None
+    font_scale: Annotated[float, Field(gt=0)]
+
+
+class Lease(_Contract):
+    """Exclusive hold on a device. `lease_id` is the holding session's ID."""
+
+    device_id: DeviceId
+    lease_id: SessionId
+    expires_at: AwareDatetime
+
+
+class Device(_Contract):
+    """Registry record, one per `ro.serialno`; mirrors the `devices` table."""
+
+    id: DeviceId
+    hardware_serial: str
+    adb_serial: AdbSerial
+    model: str
+    manufacturer: str
+    api_level: PositiveInt
+    abi: str
+    status: DeviceStatus
+    health: DeviceHealth
+    last_seen_at: AwareDatetime
+    lease: Lease | None = None
 
 
 class Bounds(_Contract):
@@ -55,7 +145,7 @@ class BuildRequest(_Contract):
     """
 
     build_id: BuildId
-    commit_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    commit_sha: CommitSha
     worktree: Path
     output_dir: Path
     timeout_seconds: PositiveInt
@@ -63,12 +153,23 @@ class BuildRequest(_Contract):
     target_framework: str | None = None
 
 
+class BuildManifest(_Contract):
+    """Identity of an immutable APK: what was built, from which commit, with which tools."""
+
+    build_id: BuildId
+    commit_sha: CommitSha
+    framework: Framework
+    package_id: str
+    apk_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    toolchain: dict[str, str]
+
+
 class BuildOutput(_Contract):
-    """What a provider produced. Checksum and manifest are computed by the build framework."""
+    """What a provider produced."""
 
     apk_path: Path
     log_path: Path
-    toolchain: dict[str, str]
+    manifest: BuildManifest
 
 
 class ArtifactMeta(_Contract):
@@ -77,7 +178,7 @@ class ArtifactMeta(_Contract):
     kind: ArtifactKind
     media_type: str
     build_id: BuildId
-    commit_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    commit_sha: CommitSha
     session_id: SessionId | None = None
     label: str | None = None
 

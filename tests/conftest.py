@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from devicefarm.contracts.ids import AdbSerial
+from devicefarm.contracts.models import BatteryStatus, DisplaySettings, DisplaySize
 from devicefarm.testing.fakes import FakeAdbClient, FakeClock, FakePhone
 
 ADB_FIXTURES = Path(__file__).parent / "fixtures" / "adb"
@@ -16,16 +17,26 @@ SERIALS = {
     "galaxy_a35": AdbSerial("192.168.50.21:37145"),
     "redmi_note_12": AdbSerial("SYNTHREDMI0001"),
 }
+# Synthetic display/battery values per model (not recorded).
+DISPLAYS = {
+    "pixel_7": (1080, 2400, 420),
+    "galaxy_a35": (1080, 2340, 450),
+    "redmi_note_12": (1080, 2400, 440),
+}
 SAMPLE_PACKAGE = "org.example.dfsample"
 SAMPLE_APK = Path("/srv/devicefarm/builds/b-1/app.apk")
 
 
 def load_phone(model: str) -> FakePhone:
-    model_dir = ADB_FIXTURES / model
+    width, height, density = DISPLAYS[model]
     return FakePhone(
-        getprop=(model_dir / "getprop.txt").read_text(),
-        wm_size=(model_dir / "wm_size.txt").read_text(),
-        wm_density=(model_dir / "wm_density.txt").read_text(),
+        getprop=(ADB_FIXTURES / model / "getprop.txt").read_text(),
+        display=DisplaySettings(
+            physical_size=DisplaySize(width=width, height=height),
+            physical_density=density,
+            font_scale=1.0,
+        ),
+        battery=BatteryStatus(level_percent=80, charging=True, temperature_c=29.5),
         ui_dump=(ADB_FIXTURES / "ui_dump.xml").read_text(),
         screencap=(ADB_FIXTURES / "screencap.png").read_bytes(),
         logcat=(ADB_FIXTURES / "logcat.txt").read_text(),

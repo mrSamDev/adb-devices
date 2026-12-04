@@ -1,8 +1,9 @@
 """Interfaces injected into every component, so device workers can move to another host.
 
 AdbClient exposes only named operations with typed arguments. There is deliberately no
-method that takes a shell string or an adb argv. Operations whose output needs parsing
-return the raw text; parsers are pure functions owned by the consuming WP.
+method that takes a shell string or an adb argv. `devices_l`, `getprop`, `dump_ui` and
+`logcat` return raw text because their parsers are pure functions owned by WP03/WP05/WP10
+and tested on recordings; the other reads return typed models.
 """
 
 from __future__ import annotations
@@ -12,12 +13,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
+from pydantic import SecretStr
+
 from devicefarm.contracts.ids import AdbSerial, ArtifactId
 from devicefarm.contracts.models import (
+    AdbAddress,
     ArtifactMeta,
     ArtifactRecord,
+    BatteryStatus,
     BuildOutput,
     BuildRequest,
+    DisplaySettings,
+    DisplaySize,
+    MdnsService,
     UiHierarchy,
     UiNode,
 )
@@ -43,24 +51,36 @@ class AdbClient(Protocol):
         """Return the stdout of `adb devices -l`."""
         ...
 
-    async def connect(self, address: str) -> None:
-        """Connect to a wireless-debugging `host:port`."""
+    async def mdns_services(self) -> list[MdnsService]:
+        """Return wireless-debugging services advertised on the LAN (`adb mdns services`)."""
+        ...
+
+    async def pair(self, address: AdbAddress, pairing_code: SecretStr) -> None:
+        """Pair with a phone's pairing endpoint; the code never appears in logs or errors."""
+        ...
+
+    async def connect(self, address: AdbAddress) -> None:
+        """Connect to a paired phone's wireless-debugging endpoint."""
+        ...
+
+    async def disconnect(self, address: AdbAddress) -> None:
+        """Drop a wireless connection."""
         ...
 
     async def getprop(self, serial: AdbSerial) -> str:
         """Return the full `getprop` listing."""
         ...
 
-    async def wm_size(self, serial: AdbSerial) -> str:
-        """Return the stdout of `wm size`."""
+    async def battery_status(self, serial: AdbSerial) -> BatteryStatus:
+        """Probe battery level, charging state and temperature."""
         ...
 
-    async def wm_density(self, serial: AdbSerial) -> str:
-        """Return the stdout of `wm density`."""
+    async def display_settings(self, serial: AdbSerial) -> DisplaySettings:
+        """Read physical and override display values; sessions store this to restore later."""
         ...
 
-    async def font_scale(self, serial: AdbSerial) -> str:
-        """Return the `system font_scale` setting as printed."""
+    async def set_display_size(self, serial: AdbSerial, size: DisplaySize | None) -> None:
+        """Override display size; `None` resets it to the physical value."""
         ...
 
     async def set_density(self, serial: AdbSerial, dpi: int | None) -> None:

@@ -2,13 +2,26 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from pydantic import SecretStr
+
 from devicefarm.contracts.errors import AdbCommandFailed
 from devicefarm.contracts.ids import AdbSerial
+from devicefarm.contracts.models import (
+    AdbAddress,
+    BatteryStatus,
+    DisplaySettings,
+    DisplaySize,
+    MdnsService,
+)
+
+
+def _serial_of(address: AdbAddress) -> AdbSerial:
+    return AdbSerial(f"{address.host}:{address.port}")
 
 
 @dataclass(slots=True)
@@ -16,14 +29,12 @@ class FakePhone:
     """Recorded output of one phone, plus the state the fake's commands mutate."""
 
     getprop: str
-    wm_size: str
-    wm_density: str
     ui_dump: str
     screencap: bytes
     logcat: str
+    display: DisplaySettings
+    battery: BatteryStatus
     online: bool = True
-    font_scale: str = "1.0"
-    density_override: int | None = None
     installed_packages: set[str] = field(default_factory=set)
     cleared_packages: list[str] = field(default_factory=list)
     running_packages: set[str] = field(default_factory=set)
@@ -41,6 +52,8 @@ class FakeAdbClient:
         devices_l: Recorded `adb devices -l` output returned verbatim.
         phones: Phones reachable by serial; an `online=False` phone fails every command.
         apk_packages: Package each installable APK contains, standing in for the APK itself.
+        mdns_services: Services `mdns_services` reports.
+        pairing_codes: Code each pairing endpoint accepts.
     """
 
     def __init__(
@@ -48,10 +61,15 @@ class FakeAdbClient:
         devices_l: str,
         phones: Mapping[AdbSerial, FakePhone],
         apk_packages: Mapping[Path, str],
+        mdns_services: Sequence[MdnsService] = (),
+        pairing_codes: Mapping[AdbAddress, str] | None = None,
     ) -> None:
         self._devices_l = devices_l
         self.phones = dict(phones)
         self._apk_packages = dict(apk_packages)
+        self._mdns_services = list(mdns_services)
+        self._pairing_codes = dict(pairing_codes or {})
+        self.paired: set[AdbAddress] = set()
 
     def _phone(self, serial: AdbSerial, operation: str) -> FakePhone:
         phone = self.phones.get(serial)
@@ -74,32 +92,49 @@ class FakeAdbClient:
     async def devices_l(self) -> str:
         return self._devices_l
 
-    async def connect(self, address: str) -> None:
-        phone = self.phones.get(AdbSerial(address))
+    async def mdns_services(self) -> list[MdnsService]:
+        return list(self._mdns_services)
+
+    async def pair(self, address: AdbAddress, pairing_code: SecretStr) -> None:
+        if self._pairing_codes.get(address) != pairing_code.get_secret_value():
+            raise AdbCommandFailed(
+                f"pairing with {_serial_of(address)} failed",
+                {"address": _serial_of(address), "operation": "pair"},
+            )
+        self.paired.add(address)
+
+    async def connect(self, address: AdbAddress) -> None:
+        phone = self.phones.get(_serial_of(address))
         if phone is None:
-            raise AdbCommandFailed(f"cannot connect to {address}", {"address": address})
+            raise AdbCommandFailed(
+                f"cannot connect to {_serial_of(address)}",
+                {"address": _serial_of(address), "operation": "connect"},
+            )
         phone.online = True
+
+    async def disconnect(self, address: AdbAddress) -> None:
+        self._phone(_serial_of(address), "disconnect").online = False
 
     async def getprop(self, serial: AdbSerial) -> str:
         return self._phone(serial, "getprop").getprop
 
-    async def wm_size(self, serial: AdbSerial) -> str:
-        return self._phone(serial, "wm_size").wm_size
+    async def battery_status(self, serial: AdbSerial) -> BatteryStatus:
+        return self._phone(serial, "battery_status").battery
 
-    async def wm_density(self, serial: AdbSerial) -> str:
-        phone = self._phone(serial, "wm_density")
-        if phone.density_override is None:
-            return phone.wm_density
-        return f"{phone.wm_density}Override density: {phone.density_override}\n"
+    async def display_settings(self, serial: AdbSerial) -> DisplaySettings:
+        return self._phone(serial, "display_settings").display
 
-    async def font_scale(self, serial: AdbSerial) -> str:
-        return self._phone(serial, "font_scale").font_scale
+    async def set_display_size(self, serial: AdbSerial, size: DisplaySize | None) -> None:
+        phone = self._phone(serial, "set_display_size")
+        phone.display = phone.display.model_copy(update={"override_size": size})
 
     async def set_density(self, serial: AdbSerial, dpi: int | None) -> None:
-        self._phone(serial, "set_density").density_override = dpi
+        phone = self._phone(serial, "set_density")
+        phone.display = phone.display.model_copy(update={"override_density": dpi})
 
     async def set_font_scale(self, serial: AdbSerial, scale: float) -> None:
-        self._phone(serial, "set_font_scale").font_scale = str(scale)
+        phone = self._phone(serial, "set_font_scale")
+        phone.display = phone.display.model_copy(update={"font_scale": scale})
 
     async def install(self, serial: AdbSerial, apk: Path) -> None:
         phone = self._phone(serial, "install")

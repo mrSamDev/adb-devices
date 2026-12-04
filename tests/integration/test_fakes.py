@@ -9,7 +9,7 @@ import pytest
 
 from devicefarm.contracts.errors import AdbCommandFailed, ArtifactNotFound, BuildTimeout
 from devicefarm.contracts.ids import ArtifactId, BuildId
-from devicefarm.contracts.models import ArtifactMeta, Bounds, BuildRequest, UiNode
+from devicefarm.contracts.models import ArtifactMeta, Bounds, BuildManifest, BuildRequest, UiNode
 from devicefarm.contracts.states import ArtifactKind, Framework
 from devicefarm.testing.fakes import (
     FakeAppAdapter,
@@ -83,17 +83,25 @@ def _request(tmp_path: Path) -> BuildRequest:
 
 
 async def test_build_provider_writes_apk_and_log(tmp_path: Path) -> None:
-    provider = FakeBuildProvider(Framework.ANDROID_NATIVE, b"PK\x03\x04apk", {"gradle": "8.10"})
+    apk = b"PK\x03\x04apk"
+    provider = FakeBuildProvider(Framework.ANDROID_NATIVE, SAMPLE_PACKAGE, apk, {"gradle": "8.10"})
     output = await provider.build(_request(tmp_path))
-    assert output.apk_path.read_bytes() == b"PK\x03\x04apk"
+    assert output.apk_path.read_bytes() == apk
     assert output.log_path.read_text() == "fake build b-7\n"
-    assert output.toolchain == {"gradle": "8.10"}
+    assert output.manifest == BuildManifest(
+        build_id=BuildId("b-7"),
+        commit_sha=SHA,
+        framework=Framework.ANDROID_NATIVE,
+        package_id=SAMPLE_PACKAGE,
+        apk_sha256=hashlib.sha256(apk).hexdigest(),
+        toolchain={"gradle": "8.10"},
+    )
     assert provider.framework is Framework.ANDROID_NATIVE
 
 
 async def test_build_provider_raises_configured_failure(tmp_path: Path) -> None:
     timeout = BuildTimeout("build b-7 exceeded 900 s", {"build_id": "b-7"})
-    provider = FakeBuildProvider(Framework.MAUI, b"", {}, failure=timeout)
+    provider = FakeBuildProvider(Framework.MAUI, SAMPLE_PACKAGE, b"", {}, failure=timeout)
     with pytest.raises(BuildTimeout) as caught:
         await provider.build(_request(tmp_path))
     assert caught.value is timeout

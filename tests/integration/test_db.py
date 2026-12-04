@@ -9,9 +9,11 @@ from pathlib import Path
 
 import aiosqlite
 import pytest
+from pydantic import ValidationError
 
 from devicefarm.contracts.errors import DeviceUnavailable
 from devicefarm.contracts.ids import DeviceId, SessionId
+from devicefarm.contracts.models import Lease
 from devicefarm.contracts.states import DeviceHealth, DeviceStatus, JobState, SessionState
 from devicefarm.db import connection
 from devicefarm.db.connection import migrate, open_database
@@ -124,10 +126,20 @@ async def test_state_check_constraints_match_enums(
 
 async def test_lease_marks_device_leased(db: aiosqlite.Connection) -> None:
     await _add_device(db, "d-1")
-    await acquire_lease(db, DeviceId("d-1"), SessionId("s-1"), EXPIRES)
+    lease = await acquire_lease(db, DeviceId("d-1"), SessionId("s-1"), EXPIRES)
+    assert lease == Lease(device_id=DeviceId("d-1"), lease_id=SessionId("s-1"), expires_at=EXPIRES)
     assert await _lease_of(db, "d-1") == ("leased", "s-1")
     async with db.execute("SELECT lease_expires_at FROM devices") as cur:
         assert await cur.fetchone() == (EXPIRES.isoformat(),)
+
+
+async def test_naive_expiry_is_rejected_before_anything_is_written(
+    db: aiosqlite.Connection,
+) -> None:
+    await _add_device(db, "d-1")
+    with pytest.raises(ValidationError, match="timezone_aware"):
+        await acquire_lease(db, DeviceId("d-1"), SessionId("s-1"), datetime(2026, 12, 4))  # noqa: DTZ001
+    assert await _lease_of(db, "d-1") == ("available", None)
 
 
 @pytest.mark.parametrize("status", ["leased", "offline", "unauthorized", "maintenance"])
