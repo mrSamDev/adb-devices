@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from devicefarm.security.auth import BearerAuthenticator
 
 BEARER_SCHEME: Final = "bearerAuth"
+MAX_BODY_BYTES: Final = 64 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,10 +66,35 @@ def create_api(services: ApiServices) -> FastAPI:
                 headers={"WWW-Authenticate": "Bearer"},
             )
         request.state.caller = caller
+        if not await _read_bounded_body(request):
+            return error_response(
+                413,
+                "request_too_large",
+                f"request bodies are limited to {MAX_BODY_BYTES} bytes",
+                {"max_bytes": MAX_BODY_BYTES},
+            )
         return await call_next(request)
 
     app.openapi = lambda: _openapi(app)  # type: ignore[method-assign]  # FastAPI documents this override
     return app
+
+
+async def _read_bounded_body(request: Request) -> bool:
+    """Read the body, giving up past `MAX_BODY_BYTES`; False means it was too large.
+
+    The declared length is only a hint (it can be absent or false), so the bytes actually
+    received are counted. The body is handed back to the route through the request cache.
+    """
+    declared = request.headers.get("content-length")
+    if declared is not None and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
+        return False
+    received = bytearray()
+    async for chunk in request.stream():
+        received += chunk
+        if len(received) > MAX_BODY_BYTES:
+            return False
+    request._body = bytes(received)  # Starlette replays a cached body to the route
+    return True
 
 
 def _openapi(app: FastAPI) -> dict[str, Any]:

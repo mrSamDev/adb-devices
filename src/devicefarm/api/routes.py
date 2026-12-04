@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Final
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import PlainTextResponse
 
+from devicefarm.api.audit import AuditUnavailableError
 from devicefarm.api.errors import ErrorResponse
 from devicefarm.api.schemas import (
     BuildResponse,
@@ -19,7 +20,11 @@ from devicefarm.api.schemas import (
     ReserveRequest,
     SessionResponse,
 )
-from devicefarm.api.sessions import owned_session
+from devicefarm.api.sessions import (
+    SessionForbiddenError,
+    SessionRecord,
+    owned_session,
+)
 from devicefarm.app import HealthResponse
 from devicefarm.build.files import MAX_LOG_BYTES, read_regular
 from devicefarm.contracts.errors import DeviceFarmError
@@ -27,7 +32,12 @@ from devicefarm.contracts.ids import ArtifactId, BuildId, JobId, SessionId
 from devicefarm.contracts.models import ArtifactRecord, Device, Lease
 from devicefarm.diagnostics.redaction import redact
 from devicefarm.jobs.runner import BuildJobRequest
-from devicefarm.jobs.store import BuildNotFoundError, JobRecord
+from devicefarm.jobs.store import (
+    BuildNotFoundError,
+    JobAlreadyFinishedError,
+    JobNotFoundError,
+    JobRecord,
+)
 from devicefarm.scheduling.service import LeaseRequest
 
 if TYPE_CHECKING:
@@ -84,21 +94,40 @@ async def reserve_session(
     session_id, lease = await services.leases.reserve(
         LeaseRequest(owner=caller, device_id=body.device_id, criteria=body.criteria)
     )
-    await services.audit.record(
-        caller, "session.reserve", session_id=session_id, device_id=lease.device_id
-    )
+    try:
+        await services.audit.record(
+            caller, "session.reserve", session_id=session_id, device_id=lease.device_id
+        )
+    except AuditUnavailableError:
+        # The client never hears of this session, so nobody would ever release it.
+        await services.leases.release(session_id)
+        raise
     return SessionResponse(session_id=session_id, lease=lease)
+
+
+async def _owned(
+    services: ApiServices, session_id: SessionId, caller: str, action: str
+) -> SessionRecord:
+    try:
+        return await owned_session(services.sessions_conn, session_id, caller)
+    except SessionForbiddenError:
+        await services.audit.record(
+            caller,
+            f"{action}.denied",
+            session_id=session_id,
+            details={"code": SessionForbiddenError.code},
+        )
+        raise
 
 
 @router.post("/sessions/{session_id}/heartbeat")
 async def heartbeat_session(session_id: SessionId, services: Services, caller: Caller) -> Lease:
     """Extend the lease of a session the caller owns."""
-    await owned_session(services.sessions_conn, session_id, caller)
-    lease = await services.leases.heartbeat(session_id)
+    session = await _owned(services, session_id, caller, "session.heartbeat")
     await services.audit.record(
-        caller, "session.heartbeat", session_id=session_id, device_id=lease.device_id
+        caller, "session.heartbeat", session_id=session_id, device_id=session.device_id
     )
-    return lease
+    return await services.leases.heartbeat(session_id)
 
 
 @router.delete("/sessions/{session_id}")
@@ -106,16 +135,11 @@ async def release_session(
     session_id: SessionId, services: Services, caller: Caller
 ) -> ReleaseResponse:
     """Release a session the caller owns; cleanup runs before the device is available again."""
-    session = await owned_session(services.sessions_conn, session_id, caller)
-    status = await services.leases.release(session_id)
+    session = await _owned(services, session_id, caller, "session.release")
     await services.audit.record(
-        caller,
-        "session.release",
-        session_id=session_id,
-        device_id=session.device_id,
-        details={"device_status": status.value},
+        caller, "session.release", session_id=session_id, device_id=session.device_id
     )
-    return ReleaseResponse(device_status=status)
+    return ReleaseResponse(device_status=await services.leases.release(session_id))
 
 
 @router.post("/builds", status_code=202, responses={429: {"model": ErrorResponse}})
@@ -127,18 +151,23 @@ async def submit_build(
         BuildJobRequest(
             framework=body.framework,
             commit_sha=body.commit_sha,
-            worktree=body.worktree,
+            worktree=Path(body.worktree),
             timeout_seconds=body.timeout_seconds,
             project_file=body.project_file,
             target_framework=body.target_framework,
-        )
-    )
-    await services.audit.record(
+        ),
         caller,
-        "build.submit",
-        build_id=build_id,
-        details={"job_id": job_id, "framework": body.framework.value},
     )
+    try:
+        await services.audit.record(
+            caller,
+            "build.submit",
+            build_id=build_id,
+            details={"job_id": job_id, "framework": body.framework.value},
+        )
+    except AuditUnavailableError:
+        await services.runner.cancel(job_id)
+        raise
     response.headers["Location"] = f"/jobs/{job_id}"
     return JobAccepted(job_id=job_id, build_id=build_id)
 
@@ -178,9 +207,19 @@ async def get_job(job_id: JobId, services: Services) -> JobRecord:
 
 @router.post("/jobs/{job_id}/cancel")
 async def cancel_job(job_id: JobId, services: Services, caller: Caller) -> JobRecord:
-    """Cancel a queued or running job; a running build's container is stopped first."""
-    await services.runner.cancel(job_id)
+    """Cancel a queued or running job.
+
+    The job is marked cancelled first; a running build is then stopped (its container
+    removed) before the response is sent.
+    """
     await services.audit.record(caller, "job.cancel", details={"job_id": job_id})
+    try:
+        await services.runner.cancel(job_id)
+    except (JobNotFoundError, JobAlreadyFinishedError) as err:
+        await services.audit.record(
+            caller, "job.cancel_denied", details={"job_id": job_id, "code": err.code}
+        )
+        raise
     return await services.jobs.get_job(job_id)
 
 

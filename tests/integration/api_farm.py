@@ -55,6 +55,11 @@ class Farm:
     def as_(self, token: str) -> dict[str, str]:
         return {"Authorization": f"Bearer {token}"}
 
+    async def execute(self, sql: str) -> None:
+        async with aiosqlite.connect(self.db_path) as conn:
+            await conn.execute(sql)
+            await conn.commit()
+
     async def rows(self, sql: str) -> list[tuple[object, ...]]:
         async with aiosqlite.connect(self.db_path) as conn, conn.execute(sql) as cursor:
             return [tuple(r) for r in await cursor.fetchall()]
@@ -102,6 +107,7 @@ async def farm(
         RunnerSettings(
             workers=1,
             max_queued=3,
+            max_active_per_caller=3,
             output_root=tmp_path / "outputs",
             new_job_id=lambda: JobId(f"job-{next(job_counter)}"),
             new_build_id=lambda: BuildId(f"build-{next(build_counter)}"),

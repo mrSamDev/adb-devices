@@ -182,7 +182,7 @@
       },
       "BuildSubmitRequest": {
         "additionalProperties": false,
-        "description": "What to build; `worktree` must lie under the operator's worktree root.",
+        "description": "What to build.\n\n`worktree` is only a string here; the build provider confines it to the operator's\nworktree root and rejects anything outside.",
         "properties": {
           "commit_sha": {
             "$ref": "#/components/schemas/CommitSha"
@@ -193,6 +193,7 @@
           "project_file": {
             "anyOf": [
               {
+                "maxLength": 512,
                 "type": "string"
               },
               {
@@ -204,6 +205,7 @@
           "target_framework": {
             "anyOf": [
               {
+                "pattern": "^[A-Za-z0-9.\\-]{1,64}$",
                 "type": "string"
               },
               {
@@ -219,7 +221,8 @@
             "type": "integer"
           },
           "worktree": {
-            "format": "path",
+            "maxLength": 4096,
+            "minLength": 1,
             "title": "Worktree",
             "type": "string"
           }
@@ -676,6 +679,8 @@
           "device_id": {
             "anyOf": [
               {
+                "maxLength": 128,
+                "minLength": 1,
                 "type": "string"
               },
               {
@@ -1272,7 +1277,7 @@
     },
     "/jobs/{job_id}/cancel": {
       "post": {
-        "description": "Cancel a queued or running job; a running build's container is stopped first.",
+        "description": "Cancel a queued or running job.\n\nThe job is marked cancelled first; a running build is then stopped (its container\nremoved) before the response is sent.",
         "operationId": "cancel_job_jobs__job_id__cancel_post",
         "parameters": [
           {

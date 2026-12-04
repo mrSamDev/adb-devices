@@ -55,6 +55,18 @@ class JobAlreadyFinishedError(DeviceFarmError):
     code: ClassVar[str] = "job_already_finished"
 
 
+class JobIdTakenError(DeviceFarmError):
+    """The job ID factory repeated an ID; this is a farm fault, not a caller mistake."""
+
+    code: ClassVar[str] = "job_id_taken"
+
+
+class InvalidJobTransitionError(DeviceFarmError):
+    """`finish` was asked for a state that is not terminal."""
+
+    code: ClassVar[str] = "invalid_job_transition"
+
+
 class _Record(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -93,6 +105,22 @@ class BuildSubmission:
     framework: Framework
     commit_sha: str
     worktree: Path
+
+
+def _duplicate_error(err: sqlite3.IntegrityError, submission: BuildSubmission) -> Exception:
+    """Map a unique-constraint failure to the ID that collided; anything else is unexpected."""
+    message = str(err)
+    if "builds.id" in message:
+        return BuildIdTakenError(
+            f"build {submission.build_id} already exists; submit with a new build ID",
+            {"build_id": submission.build_id},
+        )
+    if "jobs.id" in message:
+        return JobIdTakenError(
+            f"job {submission.job_id} already exists; the job ID source repeated an ID",
+            {"job_id": submission.job_id},
+        )
+    return err
 
 
 def _utc_text(moment: datetime) -> str:
@@ -144,10 +172,7 @@ class JobStore:
                 await self._conn.commit()
             except sqlite3.IntegrityError as err:
                 await self._conn.rollback()
-                raise BuildIdTakenError(
-                    f"build {submission.build_id} already exists; submit with a new build ID",
-                    {"build_id": submission.build_id},
-                ) from err
+                raise _duplicate_error(err, submission) from err
 
     async def claim(self, job_id: JobId) -> bool:
         """Move `queued` to `running`; False if another worker or a cancel got there first."""
@@ -170,7 +195,10 @@ class JobStore:
         """Move `running` to a terminal state; False if the job is no longer running."""
         async with self._write_lock:
             if state not in _TERMINAL:
-                raise ValueError(f"finish needs a terminal state, got {state}")
+                raise InvalidJobTransitionError(
+                    f"job {job_id} cannot be finished as {state}; use a terminal state",
+                    {"job_id": job_id, "state": state.value},
+                )
             cursor = await self._conn.execute(
                 "UPDATE jobs SET state = ?, finished_at = ?, error_code = ?, error_message = ? "
                 "WHERE id = ? AND state = 'running'",
@@ -198,18 +226,25 @@ class JobStore:
             await self._conn.commit()
             if cursor.rowcount == 1:
                 return
-            job = await self.get_job(job_id)
+            job = await self._fetch_job(job_id)
             raise JobAlreadyFinishedError(
                 f"job {job_id} already {job.state}; nothing to cancel",
                 {"job_id": job_id, "state": job.state.value},
             )
 
-    async def record_build(self, manifest: BuildManifest, apk_path: Path) -> None:
-        """Store a finished build's manifest and the path of its published APK."""
+    async def record_build(self, manifest: BuildManifest, apk_path: Path) -> bool:
+        """Store a finished build's manifest, only while its job is still running.
+
+        Returns:
+            False if the job was cancelled (or otherwise ended) first; nothing is stored
+            and the caller must discard the published files.
+        """
         async with self._write_lock:
             cursor = await self._conn.execute(
-                "UPDATE builds SET package_id = ?, apk_path = ?, apk_sha256 = ?, manifest_json = ? "
-                "WHERE id = ?",
+                "UPDATE builds SET package_id = ?, apk_path = ?, apk_sha256 = ?, "
+                "manifest_json = ? WHERE id = ? "
+                "AND EXISTS (SELECT 1 FROM jobs WHERE jobs.id = builds.job_id "
+                "AND jobs.state = 'running')",
                 (
                     manifest.package_id,
                     str(apk_path),
@@ -219,10 +254,7 @@ class JobStore:
                 ),
             )
             await self._conn.commit()
-            if cursor.rowcount != 1:
-                raise BuildNotFoundError(
-                    f"build {manifest.build_id} does not exist", {"build_id": manifest.build_id}
-                )
+            return cursor.rowcount == 1
 
     async def fail_interrupted(self) -> int:
         """End jobs a previous process left queued or running; return how many.
@@ -242,6 +274,10 @@ class JobStore:
 
     async def get_job(self, job_id: JobId) -> JobRecord:
         """Return the job; raises `JobNotFoundError`."""
+        async with self._write_lock:
+            return await self._fetch_job(job_id)
+
+    async def _fetch_job(self, job_id: JobId) -> JobRecord:
         async with self._conn.execute(
             "SELECT id, kind, state, created_at, started_at, finished_at, error_code, "
             "error_message FROM jobs WHERE id = ?",
@@ -262,12 +298,19 @@ class JobStore:
         )
 
     async def get_build(self, build_id: BuildId) -> BuildRecord:
-        """Return the build; raises `BuildNotFoundError`."""
-        async with self._conn.execute(
-            "SELECT id, job_id, framework, commit_sha, created_at, manifest_json, apk_path "
-            "FROM builds WHERE id = ?",
-            (build_id,),
-        ) as cursor:
+        """Return the build; raises `BuildNotFoundError`.
+
+        Takes the write lock too: on a shared connection an unlocked read would see another
+        task's uncommitted half of a submission.
+        """
+        async with (
+            self._write_lock,
+            self._conn.execute(
+                "SELECT id, job_id, framework, commit_sha, created_at, manifest_json, apk_path "
+                "FROM builds WHERE id = ?",
+                (build_id,),
+            ) as cursor,
+        ):
             row = await cursor.fetchone()
         if row is None:
             raise BuildNotFoundError(f"no build {build_id}", {"build_id": build_id})

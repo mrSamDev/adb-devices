@@ -6,6 +6,7 @@ so an unconfigured farm refuses to start instead of running open.
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 from collections.abc import Mapping
 from typing import Final
@@ -16,6 +17,10 @@ from devicefarm.contracts.errors import ConfigInvalid
 
 MIN_TOKEN_CHARS: Final = 32
 _SCHEME: Final = "Bearer "
+
+
+def _digest(token: str) -> bytes:
+    return hashlib.sha256(token.encode()).digest()
 
 
 class BearerAuthenticator:
@@ -41,10 +46,13 @@ class BearerAuthenticator:
                     "generate a longer one",
                     {"caller": name},
                 )
-        self._tokens = {name: secret.get_secret_value().encode() for name, secret in tokens.items()}
+        # Digests have a fixed length, so comparison time does not depend on token length.
+        self._digests = {
+            name: _digest(secret.get_secret_value()) for name, secret in tokens.items()
+        }
 
     def __repr__(self) -> str:
-        return f"BearerAuthenticator(callers={sorted(self._tokens)})"
+        return f"BearerAuthenticator(callers={sorted(self._digests)})"
 
     def authenticate(self, authorization: str | None) -> str | None:
         """Return the caller name for an `Authorization` header value, or None.
@@ -54,9 +62,9 @@ class BearerAuthenticator:
         """
         if authorization is None or not authorization.startswith(_SCHEME):
             return None
-        presented = authorization.removeprefix(_SCHEME).encode()
+        presented = _digest(authorization.removeprefix(_SCHEME))
         caller: str | None = None
-        for name, token in self._tokens.items():
-            if hmac.compare_digest(presented, token):
+        for name, digest in self._digests.items():
+            if hmac.compare_digest(presented, digest):
                 caller = name
         return caller

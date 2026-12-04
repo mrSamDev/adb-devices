@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
@@ -20,7 +21,7 @@ from typing import ClassVar, Final
 from devicefarm.build.store import BuildStore
 from devicefarm.contracts.errors import BuildTimeout, ConfigInvalid, DeviceFarmError
 from devicefarm.contracts.ids import BuildId, JobId
-from devicefarm.contracts.models import BuildRequest
+from devicefarm.contracts.models import BuildOutput, BuildRequest
 from devicefarm.contracts.protocols import BuildProvider
 from devicefarm.contracts.states import Framework, JobState
 from devicefarm.diagnostics.redaction import redact
@@ -38,6 +39,23 @@ class JobQueueFullError(DeviceFarmError):
     code: ClassVar[str] = "job_queue_full"
 
 
+class CallerJobLimitError(DeviceFarmError):
+    """The caller already has its share of queued and running jobs."""
+
+    code: ClassVar[str] = "caller_job_limit"
+
+
+# Detail keys that carry host paths; an error with any of them is stored without its text.
+_PATH_KEYS: Final = frozenset({"path", "resolved", "root", "output_dir", "worktree"})
+_PATH_ERROR_MESSAGE: Final = "the build was rejected because of a path or configuration problem"
+
+
+def _remove_build_dir(directory: Path) -> None:
+    # The store makes published builds read-only; the directory must be writable to unlink.
+    directory.chmod(0o700)
+    shutil.rmtree(directory)
+
+
 @dataclass(frozen=True, slots=True)
 class RunnerSettings:
     """`workers` bounds concurrent builds, `max_queued` bounds the jobs waiting for one.
@@ -48,15 +66,16 @@ class RunnerSettings:
 
     workers: int
     max_queued: int
+    max_active_per_caller: int
     output_root: Path
     new_job_id: Callable[[], JobId]
     new_build_id: Callable[[], BuildId]
 
     def __post_init__(self) -> None:
-        if self.workers < 1 or self.max_queued < 1:
+        if min(self.workers, self.max_queued, self.max_active_per_caller) < 1:
             raise ConfigInvalid(
-                f"workers and max_queued must be at least 1, got {self.workers} and "
-                f"{self.max_queued}"
+                "workers, max_queued and max_active_per_caller must be at least 1, got "
+                f"{self.workers}, {self.max_queued} and {self.max_active_per_caller}"
             )
 
 
@@ -89,6 +108,8 @@ class JobRunner:
         self._queue: asyncio.Queue[JobId] = asyncio.Queue()
         self._reserved = 0
         self._requests: dict[JobId, tuple[BuildId, BuildJobRequest]] = {}
+        self._owners: dict[JobId, str] = {}
+        self._reserved_by: dict[str, int] = {}
         self._running: dict[JobId, asyncio.Task[None]] = {}
 
     @property
@@ -96,12 +117,13 @@ class JobRunner:
         """Jobs accepted but not yet picked up by a worker."""
         return self._queue.qsize() + self._reserved
 
-    async def submit_build(self, request: BuildJobRequest) -> tuple[JobId, BuildId]:
+    async def submit_build(self, request: BuildJobRequest, caller: str) -> tuple[JobId, BuildId]:
         """Persist a queued build job and hand it to the workers.
 
         Raises:
             ConfigInvalid: No provider is installed for `request.framework`.
             JobQueueFullError: `max_queued` jobs are already waiting.
+            CallerJobLimitError: `caller` has `max_active_per_caller` jobs queued or running.
             BuildIdTakenError: The generated build ID exists.
         """
         if request.framework not in self._providers:
@@ -115,8 +137,15 @@ class JobRunner:
                 f"{self.queued} jobs are already queued; retry when some have started",
                 {"max_queued": self._settings.max_queued},
             )
+        if self._active_for(caller) >= self._settings.max_active_per_caller:
+            raise CallerJobLimitError(
+                f"{caller} already has {self._settings.max_active_per_caller} jobs queued or "
+                "running; wait for one to finish or cancel it",
+                {"max_active_per_caller": self._settings.max_active_per_caller},
+            )
         # Reserved before the first await so concurrent submissions see each other.
         self._reserved += 1
+        self._reserved_by[caller] = self._reserved_by.get(caller, 0) + 1
         try:
             job_id, build_id = self._settings.new_job_id(), self._settings.new_build_id()
             await self._store.submit_build(
@@ -125,10 +154,16 @@ class JobRunner:
                 )
             )
             self._requests[job_id] = (build_id, request)
+            self._owners[job_id] = caller
             self._queue.put_nowait(job_id)
         finally:
             self._reserved -= 1
+            self._reserved_by[caller] -= 1
         return job_id, build_id
+
+    def _active_for(self, caller: str) -> int:
+        owned = sum(1 for owner in self._owners.values() if owner == caller)
+        return owned + self._reserved_by.get(caller, 0)
 
     async def cancel(self, job_id: JobId) -> None:
         """Cancel a queued or running job; returns once its build task has ended.
@@ -138,6 +173,7 @@ class JobRunner:
             JobAlreadyFinishedError: The job is already terminal.
         """
         await self._store.cancel(job_id)
+        self._owners.pop(job_id, None)
         task = self._running.get(job_id)
         if task is not None:
             task.cancel()
@@ -177,6 +213,8 @@ class JobRunner:
         build_id, request = self._requests.pop(job_id)
         if not await self._store.claim(job_id):
             return
+        # A bare task, not a TaskGroup child: a failing build must not cancel its siblings,
+        # and `cancel` needs a handle to stop exactly this build. It is always awaited below.
         task = asyncio.create_task(self._build(build_id, request))
         self._running[job_id] = task
         try:
@@ -194,6 +232,7 @@ class JobRunner:
             raise
         finally:
             del self._running[job_id]
+            self._owners.pop(job_id, None)
         await self._settle(job_id, task)
 
     async def _build(self, build_id: BuildId, request: BuildJobRequest) -> None:
@@ -210,8 +249,37 @@ class JobRunner:
                 target_framework=request.target_framework,
             )
         )
-        published = await self._build_store.publish(output)
-        await self._store.record_build(published.manifest, published.apk_path)
+        published = await self._publish(output)
+        recorded = False
+        try:
+            recorded = await self._store.record_build(published.manifest, published.apk_path)
+        finally:
+            # Not recorded means the job was cancelled first (or recording failed): leave no
+            # stored build behind for a job that did not succeed.
+            if not recorded:
+                await asyncio.to_thread(_remove_build_dir, published.apk_path.parent)
+
+    async def _publish(self, output: BuildOutput) -> BuildOutput:
+        publishing = asyncio.ensure_future(self._build_store.publish(output))
+        try:
+            return await asyncio.shield(publishing)
+        except asyncio.CancelledError:
+            # The copy runs in a thread that cannot be cancelled; wait for it so what it
+            # stored can be removed.
+            (stored,) = await asyncio.gather(publishing, return_exceptions=True)
+            if isinstance(stored, BuildOutput):
+                await asyncio.to_thread(_remove_build_dir, stored.apk_path.parent)
+            raise
+
+    @staticmethod
+    def _stored_text(error: DeviceFarmError) -> str:
+        """Message safe to persist and return to callers: no host paths, no secrets."""
+        if isinstance(error, ConfigInvalid) or _PATH_KEYS & error.details.keys():
+            logger.warning(
+                "build rejected: %s", error.message, extra={"details": dict(error.details)}
+            )
+            return _PATH_ERROR_MESSAGE
+        return redact(error.message)
 
     async def _settle(self, job_id: JobId, task: asyncio.Task[None]) -> None:
         if task.cancelled():
@@ -220,9 +288,11 @@ class JobRunner:
         if error is None:
             await self._store.finish(job_id, JobState.SUCCEEDED)
         elif isinstance(error, BuildTimeout):
-            await self._store.finish(job_id, JobState.TIMED_OUT, error.code, redact(error.message))
+            await self._store.finish(
+                job_id, JobState.TIMED_OUT, error.code, self._stored_text(error)
+            )
         elif isinstance(error, DeviceFarmError):
-            await self._store.finish(job_id, JobState.FAILED, error.code, redact(error.message))
+            await self._store.finish(job_id, JobState.FAILED, error.code, self._stored_text(error))
         else:
             # Build output and exception text are untrusted; keep them out of the row.
             logger.error(

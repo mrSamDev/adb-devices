@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Final, Literal
+from typing import Annotated, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -30,7 +29,7 @@ class ReadyResponse(_Body):
 class ReserveRequest(_Body):
     """Explicit selection with `device_id`, automatic selection with `criteria`."""
 
-    device_id: DeviceId | None = None
+    device_id: Annotated[DeviceId, Field(min_length=1, max_length=128)] | None = None
     criteria: DeviceCriteria = DeviceCriteria()
 
 
@@ -48,14 +47,18 @@ class ReleaseResponse(_Body):
 
 
 class BuildSubmitRequest(_Body):
-    """What to build; `worktree` must lie under the operator's worktree root."""
+    """What to build.
+
+    `worktree` is only a string here; the build provider confines it to the operator's
+    worktree root and rejects anything outside.
+    """
 
     framework: Framework
     commit_sha: CommitSha
-    worktree: Path
+    worktree: str = Field(min_length=1, max_length=4096)
     timeout_seconds: int = Field(gt=0, le=MAX_BUILD_TIMEOUT_SECONDS)
-    project_file: RepoPath | None = None
-    target_framework: str | None = None
+    project_file: Annotated[RepoPath, Field(max_length=512)] | None = None
+    target_framework: str | None = Field(default=None, pattern=r"^[A-Za-z0-9.\-]{1,64}$")
 
 
 class JobAccepted(_Body):

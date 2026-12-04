@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import hmac
 
 import pytest
@@ -69,4 +70,7 @@ def test_every_token_is_compared_even_after_a_match(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr("devicefarm.security.auth.hmac.compare_digest", spy)
     assert make().authenticate(f"Bearer {TOKEN_A}") == "alice"
-    assert sorted(compared) == [TOKEN_A.encode(), TOKEN_B.encode()]
+    assert sorted(compared) == sorted(
+        hashlib.sha256(t.encode()).digest() for t in (TOKEN_A, TOKEN_B)
+    )
+    assert {len(d) for d in compared} == {32}

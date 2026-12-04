@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
 
-from devicefarm.contracts.errors import BuildFailed
+from devicefarm.contracts.errors import BuildFailed, ConfigInvalid
 from devicefarm.contracts.ids import BuildId
 from devicefarm.contracts.models import ArtifactMeta
 from devicefarm.contracts.states import ArtifactKind, Framework
@@ -119,6 +120,8 @@ async def test_session_lifecycle_is_owned_and_audited(farm: Farm) -> None:
     actions = await farm.rows("SELECT actor, action, session_id, device_id FROM audit_events")
     assert actions == [
         ("alice", "session.reserve", session_id, "dev-pixel_7"),
+        ("bob", "session.heartbeat.denied", session_id, None),
+        ("bob", "session.release.denied", session_id, None),
         ("alice", "session.heartbeat", session_id, "dev-pixel_7"),
         ("alice", "session.release", session_id, "dev-pixel_7"),
     ]
@@ -259,9 +262,12 @@ async def test_cancel_running_job_then_cancel_again_is_409(farm: Farm, tmp_path:
     again = await farm.client.post("/jobs/job-1/cancel", headers=farm.as_(ALICE))
     assert again.status_code == 409
     assert again.json()["error"]["details"]["state"] == "cancelled"
-    assert await farm.rows(
-        "SELECT actor, action FROM audit_events WHERE action = 'job.cancel'"
-    ) == [("bob", "job.cancel")]
+    assert await farm.rows("SELECT actor, action FROM audit_events ORDER BY id") == [
+        ("alice", "build.submit"),
+        ("bob", "job.cancel"),
+        ("alice", "job.cancel"),
+        ("alice", "job.cancel_denied"),
+    ]
 
 
 @pytest.mark.parametrize("build_provider", [GatedProvider()], indirect=True)
@@ -271,10 +277,10 @@ async def test_full_queue_is_429_and_stores_nothing(farm: Farm, tmp_path: Path) 
     first = await farm.client.post("/builds", json=build_body(tmp_path), headers=farm.as_(ALICE))
     await gate.started.get()
     queued = [
-        await farm.client.post("/builds", json=build_body(tmp_path), headers=farm.as_(ALICE))
-        for _ in range(3)
+        await farm.client.post("/builds", json=build_body(tmp_path), headers=farm.as_(who))
+        for who in (ALICE, ALICE, BOB)
     ]
-    refused = await farm.client.post("/builds", json=build_body(tmp_path), headers=farm.as_(ALICE))
+    refused = await farm.client.post("/builds", json=build_body(tmp_path), headers=farm.as_(BOB))
     assert [r.status_code for r in (first, *queued)] == [202] * 4
     assert refused.status_code == 429
     assert refused.json()["error"]["code"] == "job_queue_full"
@@ -310,3 +316,172 @@ async def test_unsupported_method_uses_the_error_shape(farm: Farm) -> None:
     response = await farm.client.put("/devices", headers=farm.as_(ALICE))
     assert response.status_code == 405
     assert set(response.json()["error"]) == {"code", "message", "details"}
+
+
+BREAK_AUDIT = (
+    "CREATE TRIGGER no_audit BEFORE INSERT ON audit_events "
+    "BEGIN SELECT RAISE(ABORT, 'audit disk full'); END"
+)
+
+
+async def test_oversized_declared_body_is_413_in_the_error_shape(farm: Farm) -> None:
+    response = await farm.client.post(
+        "/builds", content=b"x" * (64 * 1024 + 1), headers=farm.as_(ALICE)
+    )
+    assert response.status_code == 413
+    assert response.json()["error"]["code"] == "request_too_large"
+    assert response.json()["error"]["details"] == {"max_bytes": 64 * 1024}
+
+
+async def test_body_with_a_false_content_length_is_still_bounded(farm: Farm) -> None:
+    response = await farm.client.post(
+        "/builds",
+        content=b"x" * (64 * 1024 + 1),
+        headers=farm.as_(ALICE) | {"Content-Length": "10"},
+    )
+    assert response.status_code == 413
+
+
+async def test_body_without_a_length_is_bounded(farm: Farm) -> None:
+    async def chunks() -> AsyncIterator[bytes]:
+        for _ in range(70):
+            yield b"x" * 1024
+
+    response = await farm.client.post("/builds", content=chunks(), headers=farm.as_(ALICE))
+    assert response.status_code == 413
+    assert await farm.rows("SELECT * FROM jobs") == []
+
+
+async def test_oversized_body_without_a_token_is_401_not_read(farm: Farm) -> None:
+    response = await farm.client.post("/builds", content=b"x" * (64 * 1024 + 1))
+    assert response.status_code == 401
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"worktree": "w" * 4097},
+        {"worktree": ""},
+        {"project_file": "a/" * 300},
+        {"target_framework": "net9.0; rm -rf /"},
+        {"target_framework": "n" * 65},
+        {"target_framework": ""},
+    ],
+)
+async def test_field_limits_are_422(
+    farm: Farm, tmp_path: Path, override: dict[str, object]
+) -> None:
+    response = await farm.client.post(
+        "/builds", json=build_body(tmp_path) | override, headers=farm.as_(ALICE)
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_request"
+
+
+async def test_a_plausible_target_framework_is_accepted(farm: Farm, tmp_path: Path) -> None:
+    response = await farm.client.post(
+        "/builds",
+        json=build_body(tmp_path, target_framework="net9.0-android"),
+        headers=farm.as_(ALICE),
+    )
+    assert response.status_code == 202
+
+
+async def test_device_id_length_is_limited(farm: Farm) -> None:
+    response = await farm.client.post(
+        "/sessions", json={"device_id": "d" * 129}, headers=farm.as_(ALICE)
+    )
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize("build_provider", [GatedProvider()], indirect=True)
+async def test_one_token_cannot_starve_another(farm: Farm, tmp_path: Path) -> None:
+    gate = farm.runner._providers[Framework.PREBUILT]
+    assert isinstance(gate, GatedProvider)
+    body = build_body(tmp_path)
+    mine = [await farm.client.post("/builds", json=body, headers=farm.as_(ALICE)) for _ in range(4)]
+    other = await farm.client.post("/builds", json=body, headers=farm.as_(BOB))
+    assert [r.status_code for r in mine] == [202, 202, 202, 429]
+    assert mine[3].json()["error"]["code"] == "caller_job_limit"
+    assert other.status_code == 202
+    gate.release.set()
+
+
+@pytest.mark.parametrize(
+    "build_provider",
+    [
+        FakeBuildProvider(
+            Framework.PREBUILT,
+            "org.example.app",
+            APK,
+            {},
+            ConfigInvalid("worktree /srv/secret/repo escapes", {"path": "/srv/secret/repo"}),
+        )
+    ],
+    indirect=True,
+)
+async def test_job_error_text_does_not_leak_host_paths(farm: Farm, tmp_path: Path) -> None:
+    await farm.client.post("/builds", json=build_body(tmp_path), headers=farm.as_(ALICE))
+    await farm.runner.join()
+    response = await farm.client.get("/jobs/job-1", headers=farm.as_(BOB))
+    assert response.json()["error_code"] == "config_invalid"
+    assert "/srv" not in response.text
+    assert str(tmp_path) not in response.text
+
+
+async def test_denied_attempts_are_audited(farm: Farm) -> None:
+    reserve = await farm.client.post(
+        "/sessions", json={"device_id": "dev-pixel_7"}, headers=farm.as_(ALICE)
+    )
+    session_id = reserve.json()["session_id"]
+    await farm.client.delete(f"/sessions/{session_id}", headers=farm.as_(BOB))
+    await farm.client.post("/jobs/ghost/cancel", headers=farm.as_(BOB))
+    rows = await farm.rows(
+        "SELECT actor, action, details_json FROM audit_events WHERE actor = 'bob' ORDER BY id"
+    )
+    assert rows == [
+        ("bob", "session.release.denied", '{"code": "session_forbidden"}'),
+        ("bob", "job.cancel", '{"job_id": "ghost"}'),
+        ("bob", "job.cancel_denied", '{"code": "job_not_found", "job_id": "ghost"}'),
+    ]
+
+
+async def test_audit_failure_on_reserve_leaves_no_session_the_client_never_saw(
+    farm: Farm,
+) -> None:
+    await farm.execute(BREAK_AUDIT)
+    response = await farm.client.post(
+        "/sessions", json={"device_id": "dev-pixel_7"}, headers=farm.as_(ALICE)
+    )
+    assert (response.status_code, response.json()["error"]["code"]) == (503, "audit_unavailable")
+    assert await farm.rows("SELECT status, lease_id FROM devices WHERE id = 'dev-pixel_7'") == [
+        ("available", None)
+    ]
+    assert await farm.rows("SELECT state FROM sessions") == [("released",)]
+
+
+async def test_audit_failure_blocks_release_and_cancel_before_they_act(
+    farm: Farm, tmp_path: Path
+) -> None:
+    reserve = await farm.client.post(
+        "/sessions", json={"device_id": "dev-pixel_7"}, headers=farm.as_(ALICE)
+    )
+    await farm.client.post("/builds", json=build_body(tmp_path), headers=farm.as_(ALICE))
+    await farm.execute(BREAK_AUDIT)
+    release = await farm.client.delete(
+        f"/sessions/{reserve.json()['session_id']}", headers=farm.as_(ALICE)
+    )
+    cancel = await farm.client.post("/jobs/job-1/cancel", headers=farm.as_(ALICE))
+    assert (release.status_code, cancel.status_code) == (503, 503)
+    assert await farm.rows("SELECT state FROM sessions") == [("active",)]
+    assert await farm.rows("SELECT state FROM jobs WHERE id = 'job-1'") != [("cancelled",)]
+
+
+@pytest.mark.parametrize("build_provider", [GatedProvider()], indirect=True)
+async def test_audit_failure_on_submit_cancels_the_job_the_client_never_saw(
+    farm: Farm, tmp_path: Path
+) -> None:
+    await farm.execute(BREAK_AUDIT)
+    response = await farm.client.post("/builds", json=build_body(tmp_path), headers=farm.as_(ALICE))
+    assert response.status_code == 503
+    assert await farm.rows("SELECT state FROM jobs") == [("cancelled",)]

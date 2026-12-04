@@ -13,8 +13,11 @@ from devicefarm.contracts.states import Framework, JobState
 from devicefarm.db.connection import migrate, open_database
 from devicefarm.jobs.store import (
     BuildIdTakenError,
+    BuildNotFoundError,
     BuildSubmission,
+    InvalidJobTransitionError,
     JobAlreadyFinishedError,
+    JobIdTakenError,
     JobNotFoundError,
     JobStore,
 )
@@ -122,7 +125,8 @@ async def test_record_build_stores_manifest(store: JobStore) -> None:
         apk_sha256="b" * 64,
         toolchain={"aapt2": "9"},
     )
-    await store.record_build(manifest, Path("/var/builds/build-1/app.apk"))
+    await store.claim(JobId("job-1"))
+    assert await store.record_build(manifest, Path("/var/builds/build-1/app.apk"))
     build = await store.get_build(BuildId("build-1"))
     assert build.manifest == manifest
     assert build.apk_path == Path("/var/builds/build-1/app.apk")
@@ -159,3 +163,45 @@ async def test_concurrent_submissions_with_duplicates_leave_no_orphans(
     async with conn.execute("SELECT COUNT(*) FROM builds") as cur:
         builds = (await cur.fetchone())[0]  # type: ignore[index]  # COUNT always yields a row
     assert (jobs, builds) == (10, 10)
+
+
+def manifest_for(build: str) -> BuildManifest:
+    return BuildManifest(
+        build_id=BuildId(build),
+        commit_sha=SHA,
+        framework=Framework.PREBUILT,
+        package_id="org.example.app",
+        apk_sha256="b" * 64,
+        toolchain={},
+    )
+
+
+@pytest.mark.parametrize("ended_by", ["cancel", "never_claimed"])
+async def test_record_build_is_refused_unless_the_job_is_running(
+    store: JobStore, ended_by: str
+) -> None:
+    await store.submit_build(submission())
+    if ended_by == "cancel":
+        await store.claim(JobId("job-1"))
+        await store.cancel(JobId("job-1"))
+    assert not await store.record_build(manifest_for("build-1"), Path("/x/app.apk"))
+    build = await store.get_build(BuildId("build-1"))
+    assert (build.manifest, build.apk_path) == (None, None)
+
+
+async def test_duplicate_job_id_is_not_reported_as_a_duplicate_build(store: JobStore) -> None:
+    await store.submit_build(submission(1))
+    with pytest.raises(JobIdTakenError) as err:
+        await store.submit_build(submission(1, build="other-build"))
+    assert err.value.details["job_id"] == "job-1"
+    with pytest.raises(BuildNotFoundError):
+        await store.get_build(BuildId("other-build"))
+
+
+async def test_finish_refuses_a_non_terminal_state(store: JobStore) -> None:
+    await store.submit_build(submission())
+    await store.claim(JobId("job-1"))
+    with pytest.raises(InvalidJobTransitionError) as err:
+        await store.finish(JobId("job-1"), JobState.QUEUED)
+    assert err.value.details["state"] == "queued"
+    assert (await store.get_job(JobId("job-1"))).state is JobState.RUNNING

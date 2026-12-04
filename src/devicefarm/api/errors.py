@@ -29,6 +29,8 @@ STATUS_BY_CODE: Final = {
     "artifact_not_found": 404,
     "build_failed": 422,
     "job_queue_full": 429,
+    "caller_job_limit": 429,
+    "audit_unavailable": 503,
     "adb_command_failed": 502,
     "adb_timeout": 504,
     "build_timeout": 504,
