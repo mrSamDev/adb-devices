@@ -22,13 +22,14 @@ from devicefarm.automation.display import DisplayGuard
 from devicefarm.automation.inspector import UiAutomatorInspector
 from devicefarm.automation.service import UiAutomation
 from devicefarm.build.store import BuildStore
-from devicefarm.contracts.ids import BuildId, JobId, SessionId
+from devicefarm.contracts.ids import AdbSerial, BuildId, JobId, SessionId
+from devicefarm.contracts.models import PackageId
 from devicefarm.contracts.states import Framework
 from devicefarm.db.connection import migrate, open_database
 from devicefarm.discovery.registry import DeviceRegistry
 from devicefarm.jobs.runner import JobRunner, RunnerSettings
 from devicefarm.jobs.store import JobStore
-from devicefarm.mcp.cleanup import restore_display_hook
+from devicefarm.mcp.cleanup import clear_app_state_hook, restore_display_hook
 from devicefarm.mcp.server import FarmMcpServer, create_mcp_server
 from devicefarm.mcp.services import McpServices, ResetMode
 from devicefarm.scheduling.service import LeaseService, SchedulerSettings
@@ -44,6 +45,8 @@ from tests.integration.api_farm import _seed_devices
 
 AUTOMATION_FIXTURES = Path(__file__).parents[1] / "fixtures" / "automation"
 SHA = "d" * 40
+SECOND_PACKAGE = "org.example.second"
+CALLERS = frozenset({"alice", "bob"})
 PIXEL = SERIALS["pixel_7"]
 
 
@@ -64,6 +67,16 @@ def screen_png_with_dot() -> bytes:
     return buffer.getvalue()
 
 
+class FakeForeground:
+    """Reports the sample app in front unless a test puts something else there."""
+
+    def __init__(self) -> None:
+        self.shown: dict[AdbSerial, str | None] = {}
+
+    async def foreground_package(self, serial: AdbSerial) -> str | None:
+        return self.shown.get(serial, SAMPLE_PACKAGE)
+
+
 class McpFarm:
     """In-process MCP clients for named callers over one shared set of services."""
 
@@ -75,6 +88,7 @@ class McpFarm:
         runner: JobRunner,
         clock: FakeClock,
         db_path: Path,
+        foreground: FakeForeground,
     ) -> None:
         self.services = services
         self.adb = adb
@@ -82,11 +96,12 @@ class McpFarm:
         self.runner = runner
         self.clock = clock
         self.db_path = db_path
+        self.foreground = foreground
         self._servers: dict[str, FarmMcpServer] = {}
 
     def server_for(self, caller: str) -> FarmMcpServer:
         if caller not in self._servers:
-            self._servers[caller] = create_mcp_server(self.services, caller)
+            self._servers[caller] = create_mcp_server(self.services, caller, CALLERS)
         return self._servers[caller]
 
     async def break_audit_log(self) -> None:
@@ -115,12 +130,12 @@ class McpFarm:
         reserved = await self.ok(caller, "device.reserve", strategy="explicit", device_id=device_id)
         return str(reserved["session_id"])
 
-    async def install_build(self, caller: str, session_id: str) -> str:
+    async def install_build(self, caller: str, session_id: str, framework: str = "prebuilt") -> str:
         job = await self.ok(
             caller,
             "app.build",
             source={
-                "framework": "prebuilt",
+                "framework": framework,
                 "commit_sha": SHA,
                 "worktree": "/srv/worktrees/app",
                 "timeout_seconds": 60,
@@ -153,7 +168,9 @@ async def mcp_farm(farm_root: Path, clock: FakeClock) -> AsyncIterator[McpFarm]:
         devices_l=(ADB_FIXTURES / "devices_l.txt").read_text(),
         phones={SERIALS[model]: load_phone(model) for model in PHONE_MODELS},
         apk_packages={
-            root / "store" / "builds" / f"build-{n}" / "app.apk": SAMPLE_PACKAGE
+            root / "store" / "builds" / f"build-{n}" / "app.apk": (
+                SECOND_PACKAGE if n == 2 else SAMPLE_PACKAGE
+            )
             for n in range(1, 7)
         },
     )
@@ -169,11 +186,19 @@ async def mcp_farm(farm_root: Path, clock: FakeClock) -> AsyncIterator[McpFarm]:
     job_counter = itertools.count(1)
     build_counter = itertools.count(1)
     display = DisplayGuard(fake_adb, root / "journal")
+    installed_packages: dict[AdbSerial, set[PackageId]] = {}
+    foreground = FakeForeground()
     jobs = JobStore(job_conn, clock)
     runner = JobRunner(
         jobs,
         BuildStore(root / "store" / "builds", os.geteuid()),
-        {Framework.PREBUILT: FakeBuildProvider(Framework.PREBUILT, SAMPLE_PACKAGE, b"PK", {})},
+        {
+            Framework.PREBUILT: FakeBuildProvider(Framework.PREBUILT, SAMPLE_PACKAGE, b"PK", {}),
+            # Build 2 is the second one every test submits, so its APK holds another package.
+            Framework.ANDROID_NATIVE: FakeBuildProvider(
+                Framework.ANDROID_NATIVE, SECOND_PACKAGE, b"PK2", {}
+            ),
+        },
         RunnerSettings(
             workers=1,
             max_queued=3,
@@ -193,7 +218,10 @@ async def mcp_farm(farm_root: Path, clock: FakeClock) -> AsyncIterator[McpFarm]:
             fake_adb,
             clock,
             lambda: SessionId(f"sess-{next(session_counter)}"),
-            SchedulerSettings(timedelta(minutes=15), (restore_display_hook(display),)),
+            SchedulerSettings(
+                timedelta(minutes=15),
+                (restore_display_hook(display), clear_app_state_hook(fake_adb, installed_packages)),
+            ),
         ),
         registry=DeviceRegistry(lease_conn, clock),
         runner=runner,
@@ -207,9 +235,11 @@ async def mcp_farm(farm_root: Path, clock: FakeClock) -> AsyncIterator[McpFarm]:
         adapter=adapter,
         inspector=inspector,
         clock=clock,
+        foreground=foreground,
         reset_modes=frozenset({ResetMode.CLEAR_DATA}),
+        installed_packages=installed_packages,
     )
     async with runner.running():
-        yield McpFarm(services, fake_adb, artifacts, runner, clock, db_path)
+        yield McpFarm(services, fake_adb, artifacts, runner, clock, db_path, foreground)
     for connection in (lease_conn, job_conn, audit_conn, read_conn):
         await connection.close()

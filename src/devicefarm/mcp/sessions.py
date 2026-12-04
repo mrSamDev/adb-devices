@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 
 from devicefarm.api.sessions import SessionForbiddenError, SessionNotFoundError, owned_session
 from devicefarm.contracts.errors import DeviceUnavailable, LeaseExpired
-from devicefarm.contracts.ids import AdbSerial, DeviceId, SessionId
+from devicefarm.contracts.ids import AdbSerial, BuildId, DeviceId, SessionId
 from devicefarm.contracts.states import SessionState
-from devicefarm.mcp.errors import NoAppInstalledError
+from devicefarm.mcp.errors import ForegroundMismatchError, NoAppInstalledError
 from devicefarm.mcp.services import InstalledApp, McpServices
 
 
@@ -19,6 +20,7 @@ class OwnedSession:
     session_id: SessionId
     device_id: DeviceId
     serial: AdbSerial
+    created_at: datetime
 
 
 class SessionGate:
@@ -33,28 +35,27 @@ class SessionGate:
         self._services = services
         self._caller = caller
 
-    async def open(self, session_id: SessionId, action: str) -> OwnedSession:
+    async def open(
+        self, session_id: SessionId, action: str, build_id: BuildId | None = None
+    ) -> OwnedSession:
         """Return the caller's live session, auditing the attempt first.
 
         Raises:
             SessionNotFoundError: No such session, or it belongs to another caller. The two
                 cases carry the same message and details and are both audited as denied.
-            LeaseExpired: The session ended or its lease ran out.
+            LeaseExpired: The session ended or its lease ran out (audited as denied).
+            DeviceUnavailable: The session's device is no longer registered (audited as denied).
         """
         services = self._services
         try:
             record = await owned_session(services.sessions_conn, session_id, self._caller)
         except (SessionNotFoundError, SessionForbiddenError):
-            await services.audit.record(
-                self._caller,
-                f"{action}.denied",
-                session_id=session_id,
-                details={"code": SessionNotFoundError.code},
-            )
+            await self._deny(action, session_id, SessionNotFoundError.code)
             raise SessionNotFoundError(
                 f"no session {session_id}", {"session_id": session_id}
             ) from None
         if record.state is not SessionState.ACTIVE or record.expires_at <= services.clock.now():
+            await self._deny(action, session_id, LeaseExpired.code, record.device_id)
             raise LeaseExpired(
                 f"session {session_id} is no longer active; reserve a new device",
                 {"session_id": session_id},
@@ -62,14 +63,19 @@ class SessionGate:
         devices = await services.registry.list_devices()
         device = next((d for d in devices if d.id == record.device_id), None)
         if device is None:
+            await self._deny(action, session_id, DeviceUnavailable.code, record.device_id)
             raise DeviceUnavailable(
                 f"the device of session {session_id} is no longer registered",
                 {"session_id": session_id, "device_id": record.device_id},
             )
         await services.audit.record(
-            self._caller, action, session_id=session_id, device_id=record.device_id
+            self._caller,
+            action,
+            session_id=session_id,
+            device_id=record.device_id,
+            build_id=build_id,
         )
-        return OwnedSession(session_id, record.device_id, device.adb_serial)
+        return OwnedSession(session_id, record.device_id, device.adb_serial, record.created_at)
 
     def installed(self, session: OwnedSession) -> InstalledApp:
         """The build this session installed.
@@ -84,3 +90,34 @@ class SessionGate:
                 {"session_id": session.session_id},
             )
         return app
+
+    async def require_foreground(self, session: OwnedSession) -> InstalledApp:
+        """Return the installed app after checking it is the one on screen.
+
+        Taps and keys go to whatever is in front, so without this check a notification,
+        the launcher or another app could receive an agent's input.
+
+        Raises:
+            NoAppInstalledError: Nothing was installed in this session.
+            ForegroundMismatchError: Another package, or none, is in front.
+        """
+        app = self.installed(session)
+        shown = await self._services.foreground.foreground_package(session.serial)
+        if shown != app.package_id:
+            raise ForegroundMismatchError(
+                f"session {session.session_id} is not showing its app; "
+                "call app.launch or ui.open_route first",
+                {"session_id": session.session_id},
+            )
+        return app
+
+    async def _deny(
+        self, action: str, session_id: SessionId, code: str, device_id: DeviceId | None = None
+    ) -> None:
+        await self._services.audit.record(
+            self._caller,
+            f"{action}.denied",
+            session_id=session_id,
+            device_id=device_id,
+            details={"code": code},
+        )

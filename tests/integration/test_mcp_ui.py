@@ -123,19 +123,19 @@ async def test_inspect_refuses_output_over_the_size_cap(
 
 
 async def test_tap_by_test_id_taps_the_element_centre(mcp_farm: McpFarm) -> None:
-    session_id = await mcp_farm.reserve("alice")
+    session_id = await _session_with_app(mcp_farm)
     await mcp_farm.ok("alice", "ui.tap", session_id=session_id, target={"test_id": "login_button"})
     assert mcp_farm.adb.phones[PIXEL].taps == [LOGIN_BUTTON_CENTRE]
 
 
 async def test_tap_by_point_taps_that_point(mcp_farm: McpFarm) -> None:
-    session_id = await mcp_farm.reserve("alice")
+    session_id = await _session_with_app(mcp_farm)
     await mcp_farm.ok("alice", "ui.tap", session_id=session_id, target={"x": 10, "y": 20})
     assert mcp_farm.adb.phones[PIXEL].taps == [(10, 20)]
 
 
 async def test_tap_outside_the_screen_is_refused_and_sends_nothing(mcp_farm: McpFarm) -> None:
-    session_id = await mcp_farm.reserve("alice")
+    session_id = await _session_with_app(mcp_farm)
     error = await mcp_farm.failed(
         "alice", "ui.tap", session_id=session_id, target={"x": 5000, "y": 5}
     )
@@ -144,7 +144,7 @@ async def test_tap_outside_the_screen_is_refused_and_sends_nothing(mcp_farm: Mcp
 
 
 async def test_tap_on_an_ambiguous_selector_sends_nothing(mcp_farm: McpFarm) -> None:
-    session_id = await mcp_farm.reserve("alice")
+    session_id = await _session_with_app(mcp_farm)
     error = await mcp_farm.failed(
         "alice", "ui.tap", session_id=session_id, target={"text": "Sign in"}
     )
@@ -156,14 +156,14 @@ async def test_tap_on_an_ambiguous_selector_sends_nothing(mcp_farm: McpFarm) -> 
 async def test_tap_rejects_a_target_that_is_neither_selector_nor_point(
     mcp_farm: McpFarm, target: dict[str, object]
 ) -> None:
-    session_id = await mcp_farm.reserve("alice")
+    session_id = await _session_with_app(mcp_farm)
     error = await mcp_farm.failed("alice", "ui.tap", session_id=session_id, target=target)
     assert error["code"] == "invalid_request"
     assert mcp_farm.adb.phones[PIXEL].taps == []
 
 
 async def test_swipe_sends_the_validated_points_and_duration(mcp_farm: McpFarm) -> None:
-    session_id = await mcp_farm.reserve("alice")
+    session_id = await _session_with_app(mcp_farm)
     await mcp_farm.ok(
         "alice",
         "ui.swipe",
@@ -176,7 +176,7 @@ async def test_swipe_sends_the_validated_points_and_duration(mcp_farm: McpFarm) 
 
 
 async def test_swipe_with_a_zero_duration_is_refused(mcp_farm: McpFarm) -> None:
-    session_id = await mcp_farm.reserve("alice")
+    session_id = await _session_with_app(mcp_farm)
     error = await mcp_farm.failed(
         "alice",
         "ui.swipe",
@@ -185,12 +185,12 @@ async def test_swipe_with_a_zero_duration_is_refused(mcp_farm: McpFarm) -> None:
         end={"x": 2, "y": 2},
         duration_ms=0,
     )
-    assert error["code"] == "invalid_swipe"
+    assert error["code"] == "invalid_request"
     assert mcp_farm.adb.phones[PIXEL].swipes == []
 
 
 async def test_enter_text_types_printable_ascii(mcp_farm: McpFarm) -> None:
-    session_id = await mcp_farm.reserve("alice")
+    session_id = await _session_with_app(mcp_farm)
     await mcp_farm.ok("alice", "ui.enter_text", session_id=session_id, text="hello world")
     assert mcp_farm.adb.phones[PIXEL].typed_text == ["hello world"]
 
@@ -199,14 +199,14 @@ async def test_enter_text_types_printable_ascii(mcp_farm: McpFarm) -> None:
 async def test_enter_text_refuses_text_the_phone_cannot_type_safely(
     mcp_farm: McpFarm, text: str
 ) -> None:
-    session_id = await mcp_farm.reserve("alice")
+    session_id = await _session_with_app(mcp_farm)
     error = await mcp_farm.failed("alice", "ui.enter_text", session_id=session_id, text=text)
     assert error["code"] in {"invalid_text", "invalid_request"}
     assert mcp_farm.adb.phones[PIXEL].typed_text == []
 
 
 async def test_press_back_sends_the_back_key(mcp_farm: McpFarm) -> None:
-    session_id = await mcp_farm.reserve("alice")
+    session_id = await _session_with_app(mcp_farm)
     await mcp_farm.ok("alice", "ui.press_back", session_id=session_id)
     assert mcp_farm.adb.phones[PIXEL].back_presses == 1
 
@@ -245,3 +245,79 @@ async def test_wait_for_rejects_an_attempt_limit_outside_the_bounds(
         max_attempts=attempts,
     )
     assert error["code"] == "invalid_request"
+
+
+async def test_input_is_refused_when_another_app_is_in_front(mcp_farm: McpFarm) -> None:
+    session_id = await _session_with_app(mcp_farm)
+    mcp_farm.foreground.shown[PIXEL] = "com.android.launcher"
+    phone = mcp_farm.adb.phones[PIXEL]
+    calls = {
+        "ui.tap": {"target": {"x": 1, "y": 1}},
+        "ui.swipe": {"start": {"x": 1, "y": 1}, "end": {"x": 2, "y": 2}},
+        "ui.enter_text": {"text": "hi"},
+        "ui.press_back": {},
+    }
+    for tool, arguments in calls.items():
+        error = await mcp_farm.failed("alice", tool, session_id=session_id, **arguments)
+        assert error["code"] == "app_not_in_foreground", tool
+        assert error["details"] == {"session_id": session_id}
+        assert "launcher" not in str(error)
+    assert (phone.taps, phone.swipes, phone.typed_text, phone.back_presses) == ([], [], [], 0)
+
+
+async def test_input_is_refused_when_nothing_is_in_front(mcp_farm: McpFarm) -> None:
+    session_id = await _session_with_app(mcp_farm)
+    mcp_farm.foreground.shown[PIXEL] = None
+    error = await mcp_farm.failed("alice", "ui.press_back", session_id=session_id)
+    assert error["code"] == "app_not_in_foreground"
+
+
+async def test_input_needs_an_installed_app(mcp_farm: McpFarm) -> None:
+    session_id = await mcp_farm.reserve("alice")
+    error = await mcp_farm.failed("alice", "ui.tap", session_id=session_id, target={"x": 1, "y": 1})
+    assert error["code"] == "no_app_installed"
+
+
+async def test_error_details_do_not_carry_adb_serials(mcp_farm: McpFarm) -> None:
+    session_id = await _session_with_app(mcp_farm)
+    error = await mcp_farm.failed(
+        "alice", "ui.tap", session_id=session_id, target={"x": 5000, "y": 5}
+    )
+    assert error["code"] == "point_outside_screen"
+    assert "serial" not in error["details"]
+    assert PIXEL not in str(error)
+
+
+async def test_an_oversized_screenshot_is_refused_with_advice_and_not_stored(
+    mcp_farm: McpFarm, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ui, "MAX_INLINE_IMAGE_BYTES", 100)
+    session_id = await _session_with_app(mcp_farm)
+    error = await mcp_farm.failed("alice", "ui.screenshot", session_id=session_id)
+    assert error["code"] == "screenshot_too_large"
+    assert "crop_to" in error["message"]
+    assert mcp_farm.artifacts._records == {}  # the fake has no listing
+
+
+async def test_screenshots_are_limited_per_session(
+    mcp_farm: McpFarm, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ui, "MAX_SCREENSHOTS_PER_SESSION", 2)
+    session_id = await _session_with_app(mcp_farm)
+    for _ in range(2):
+        result = await mcp_farm.call("alice", "ui.screenshot", session_id=session_id)
+        assert not result.is_error
+    error = await mcp_farm.failed("alice", "ui.screenshot", session_id=session_id)
+    assert error["code"] == "artifact_quota_exceeded"
+    assert len(mcp_farm.artifacts._records) == 2  # the fake has no listing
+
+
+async def test_screenshot_bytes_are_limited_per_session(
+    mcp_farm: McpFarm, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    size = len(screen_png())
+    monkeypatch.setattr(ui, "MAX_SCREENSHOT_BYTES_PER_SESSION", size + 1)
+    session_id = await _session_with_app(mcp_farm)
+    assert not (await mcp_farm.call("alice", "ui.screenshot", session_id=session_id)).is_error
+    error = await mcp_farm.failed("alice", "ui.screenshot", session_id=session_id)
+    assert error["code"] == "artifact_quota_exceeded"

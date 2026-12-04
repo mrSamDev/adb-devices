@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from devicefarm.api.audit import AuditUnavailableError
 from devicefarm.api.schemas import BuildSubmitRequest, JobAccepted
-from devicefarm.contracts.errors import AdbCommandFailed, AdbTimeout
 from devicefarm.jobs.runner import BuildJobRequest
 from devicefarm.jobs.store import BuildNotFoundError
 from devicefarm.mcp.errors import ResetNotAllowedError
@@ -25,8 +23,6 @@ from devicefarm.mcp.sessions import OwnedSession, SessionGate
 
 if TYPE_CHECKING:
     from mcp.server.mcpserver import MCPServer
-
-logger = logging.getLogger(__name__)
 
 
 def register_app_tools(
@@ -84,7 +80,7 @@ def register_app_tools(
     @server.tool(name="app.install")
     async def app_install(session_id: SessionArg, build_id: BuildArg) -> InstallResult:
         """Install a finished build, by ID, on the session's phone."""
-        session = await gate.open(session_id, "app.install")
+        session = await gate.open(session_id, "app.install", build_id)
         build = await services.jobs.get_build(build_id, caller)
         if build.manifest is None or build.apk_path is None:
             raise BuildNotFoundError(
@@ -92,6 +88,7 @@ def register_app_tools(
                 {"build_id": build_id},
             )
         await services.adb.install(session.serial, build.apk_path)
+        services.installed_packages.setdefault(session.serial, set()).add(build.manifest.package_id)
         services.installed[session.session_id] = InstalledApp(
             build_id=build.id,
             commit_sha=build.commit_sha,
@@ -131,26 +128,8 @@ def register_app_tools(
         else:
             await services.adb.uninstall(session.serial, app.package_id)
             del services.installed[session.session_id]
+            services.installed_packages[session.serial].discard(app.package_id)
         return _ack(session)
-
-
-async def clear_app_state(services: McpServices, session: OwnedSession) -> None:
-    """Clear the data of the app a session installed, as part of release.
-
-    A phone that cannot be cleared must not stay leased, so the failure is logged and the
-    release goes on.
-    """
-    app = services.installed.get(session.session_id)
-    if app is None:
-        return
-    try:
-        await services.adb.clear_data(session.serial, app.package_id)
-    except (AdbCommandFailed, AdbTimeout):
-        logger.warning(
-            "could not clear app data on release",
-            extra={"session_id": session.session_id, "device_id": session.device_id},
-            exc_info=True,
-        )
 
 
 def _ack(session: OwnedSession) -> SessionAck:

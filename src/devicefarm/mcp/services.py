@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
-from devicefarm.contracts.ids import BuildId, SessionId
+from devicefarm.contracts.ids import AdbSerial, BuildId, SessionId
 from devicefarm.contracts.models import PackageId
 from devicefarm.contracts.states import Framework
 
@@ -46,6 +46,26 @@ class InstalledApp:
     framework: Framework
 
 
+class ForegroundProbe(Protocol):
+    """Names the package showing on a phone.
+
+    No `AdbClient` operation reports this yet (see the WP-08 report, Contract requests), so
+    the composition root has nothing to inject until the Architect adds one.
+    """
+
+    async def foreground_package(self, serial: AdbSerial) -> str | None:
+        """Return the foreground package, or `None` when no app is in front."""
+        ...
+
+
+@dataclass(slots=True)
+class ScreenshotUsage:
+    """Screenshots one session has stored."""
+
+    count: int = 0
+    total_bytes: int = 0
+
+
 @dataclass(frozen=True, slots=True)
 class McpServices:
     """Everything the tools use.
@@ -53,7 +73,9 @@ class McpServices:
     `sessions_conn` and `audit` each need a connection nothing else writes through (see
     `AuditLog`). `reset_modes` is the operator's policy for `app.reset`; an empty set
     refuses every reset. `installed` remembers, per session, the build installed through
-    `app.install`; it lives in this process only.
+    `app.install`. `installed_packages` holds every package installed on a phone since it was
+    leased, by adb serial, and is shared with `clear_app_state_hook`, which empties it on
+    release. Both live in this process only: a farm restart forgets them.
     """
 
     leases: LeaseService
@@ -69,5 +91,8 @@ class McpServices:
     adapter: AppAdapter
     inspector: Inspector
     clock: Clock
+    foreground: ForegroundProbe
     reset_modes: frozenset[ResetMode]
+    installed_packages: dict[AdbSerial, set[PackageId]]
     installed: dict[SessionId, InstalledApp] = field(default_factory=dict)
+    screenshot_usage: dict[SessionId, ScreenshotUsage] = field(default_factory=dict)

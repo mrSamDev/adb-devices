@@ -118,3 +118,10 @@ class ComparisonResult(_Result):
     changed_pixels: int
     compared_pixels: int
     changed_area: dict[str, int] | None
+
+
+class WaitResult(_Result):
+    """`ui.wait_for` found the element after `attempts` reads of the screen."""
+
+    attempts: int
+    matches: int

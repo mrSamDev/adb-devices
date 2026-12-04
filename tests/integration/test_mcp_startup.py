@@ -9,7 +9,7 @@ from devicefarm.automation.display import DisplayChange, DisplayGuard
 from devicefarm.contracts.errors import ConfigInvalid
 from devicefarm.mcp.server import create_mcp_server, restore_display_on_start
 from tests.conftest import SERIALS
-from tests.integration.mcp_farm import McpFarm
+from tests.integration.mcp_farm import CALLERS, McpFarm
 
 pytestmark = pytest.mark.integration
 
@@ -19,8 +19,19 @@ PIXEL = SERIALS["pixel_7"]
 @pytest.mark.parametrize("caller", ["", "~unowned", "Bob", "bob\n", "a b", "-x"])
 async def test_the_caller_must_be_a_valid_configured_name(mcp_farm: McpFarm, caller: str) -> None:
     with pytest.raises(ConfigInvalid) as raised:
-        create_mcp_server(mcp_farm.services, caller)
-    assert raised.value.details == {"caller": caller}
+        create_mcp_server(mcp_farm.services, caller, CALLERS | {caller})
+    assert caller not in raised.value.message or caller == ""
+    assert raised.value.details == {}
+
+
+@pytest.mark.parametrize("caller", ["carol", "~unowned", "ALICE"])
+async def test_a_caller_outside_the_configured_set_is_refused_without_echoing_it(
+    mcp_farm: McpFarm, caller: str
+) -> None:
+    with pytest.raises(ConfigInvalid) as raised:
+        create_mcp_server(mcp_farm.services, caller, CALLERS)
+    assert caller not in str(raised.value)
+    assert raised.value.details == {}
 
 
 async def test_start_up_restores_display_settings_a_crashed_run_left(

@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from typing import TYPE_CHECKING, Literal
+
+from pydantic import ValidationError
 
 from devicefarm.api.audit import AuditUnavailableError
 from devicefarm.api.schemas import ReleaseResponse, SessionResponse
 from devicefarm.automation.display import DisplayChange
 from devicefarm.contracts.errors import AdbCommandFailed, AdbTimeout
-from devicefarm.contracts.ids import AdbSerial
-from devicefarm.contracts.models import DisplaySettings
-from devicefarm.mcp.apps import clear_app_state
-from devicefarm.mcp.errors import InvalidToolArguments
+from devicefarm.contracts.ids import AdbSerial, DeviceId
+from devicefarm.contracts.models import DisplaySettings, Lease
+from devicefarm.mcp.errors import InvalidToolArguments, invalid_arguments
 from devicefarm.mcp.schemas import DeviceArg, DeviceList, DeviceListing, SessionArg
 from devicefarm.mcp.services import McpServices
 from devicefarm.mcp.sessions import SessionGate
@@ -20,6 +23,8 @@ from devicefarm.scheduling.service import LeaseRequest
 
 if TYPE_CHECKING:
     from mcp.server.mcpserver import MCPServer
+
+logger = logging.getLogger(__name__)
 
 
 def register_device_tools(
@@ -31,9 +36,12 @@ def register_device_tools(
     async def device_list(filters: DeviceCriteria | None = None) -> DeviceList:
         """List registered devices with model, API level, status and display settings."""
         criteria = filters or DeviceCriteria()
+        devices = await services.registry.list_devices()
+        async with asyncio.TaskGroup() as group:
+            probes = [group.create_task(_display_of(services, d.id, d.adb_serial)) for d in devices]
         listings: list[DeviceListing] = []
-        for device in await services.registry.list_devices():
-            display = await _display_of(services, device.adb_serial)
+        for device, probe in zip(devices, probes, strict=True):
+            display = probe.result()
             size = None if display is None else display.physical_size
             if matches(criteria, device, size):
                 listings.append(DeviceListing(device=device, display=display))
@@ -74,12 +82,17 @@ def register_device_tools(
     async def device_release(session_id: SessionArg) -> ReleaseResponse:
         """Release a session; display settings are restored and app state cleared first."""
         session = await gate.open(session_id, "device.release")
-        await clear_app_state(services, session)
         try:
             status = await services.leases.release(session.session_id)
         finally:
             services.installed.pop(session.session_id, None)
         return ReleaseResponse(device_status=status)
+
+    @server.tool(name="device.heartbeat")
+    async def device_heartbeat(session_id: SessionArg) -> Lease:
+        """Extend the session's lease; no other call does."""
+        session = await gate.open(session_id, "device.heartbeat")
+        return await services.leases.heartbeat(session.session_id)
 
     @server.tool(name="device.set_display")
     async def device_set_display(
@@ -87,13 +100,22 @@ def register_device_tools(
     ) -> DisplaySettings:
         """Override font scale and/or density; restored when the session is released."""
         session = await gate.open(session_id, "device.set_display")
-        change = DisplayChange(font_scale=font_scale, density=density)
+        try:
+            change = DisplayChange(font_scale=font_scale, density=density)
+        except ValidationError as err:
+            raise invalid_arguments(err) from err
         await services.display.apply(session.serial, change)
         return await services.adb.display_settings(session.serial)
 
 
-async def _display_of(services: McpServices, serial: AdbSerial) -> DisplaySettings | None:
+async def _display_of(
+    services: McpServices, device_id: DeviceId, serial: AdbSerial
+) -> DisplaySettings | None:
     try:
         return await services.adb.display_settings(serial)
-    except (AdbCommandFailed, AdbTimeout):
+    except (AdbCommandFailed, AdbTimeout) as err:
+        logger.warning(
+            "display probe failed; listing the device without display settings",
+            extra={"device_id": device_id, "code": err.code},
+        )
         return None

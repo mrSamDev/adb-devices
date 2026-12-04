@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import asyncio
+from datetime import timedelta
+
+import aiosqlite
 import pytest
 
-from devicefarm.contracts.ids import JobId
+from devicefarm.contracts.ids import JobId, SessionId
+from devicefarm.mcp.services import ResetMode
 from tests.conftest import SAMPLE_PACKAGE, SERIALS
-from tests.integration.mcp_farm import SHA, McpFarm
+from tests.integration.mcp_farm import SECOND_PACKAGE, SHA, McpFarm
 
 pytestmark = pytest.mark.integration
 
@@ -138,12 +143,74 @@ async def test_release_clears_the_installed_apps_data(mcp_farm: McpFarm) -> None
     assert session_id not in mcp_farm.services.installed
 
 
-async def test_release_still_frees_the_device_when_the_clear_fails(mcp_farm: McpFarm) -> None:
+async def test_a_failed_clear_on_release_sends_the_phone_to_maintenance(
+    mcp_farm: McpFarm,
+) -> None:
     session_id = await mcp_farm.reserve("alice")
     await mcp_farm.install_build("alice", session_id)
     mcp_farm.adb.phones[PIXEL].installed_packages.clear()
     released = await mcp_farm.ok("alice", "device.release", session_id=session_id)
-    assert released == {"device_status": "available"}
+    assert released == {"device_status": "maintenance"}
+    assert mcp_farm.services.installed_packages[PIXEL] == {SAMPLE_PACKAGE}
+
+
+async def test_every_package_installed_in_a_session_is_cleared_on_release(
+    mcp_farm: McpFarm,
+) -> None:
+    session_id = await mcp_farm.reserve("alice")
+    await mcp_farm.install_build("alice", session_id)
+    await mcp_farm.install_build("alice", session_id, framework="android-native")
+    await mcp_farm.ok("alice", "device.release", session_id=session_id)
+    assert sorted(mcp_farm.adb.phones[PIXEL].cleared_packages) == [SAMPLE_PACKAGE, SECOND_PACKAGE]
+    assert mcp_farm.services.installed_packages == {}
+
+
+async def test_an_expiry_sweep_clears_app_data_too(mcp_farm: McpFarm) -> None:
+    session_id = await mcp_farm.reserve("alice")
+    await mcp_farm.install_build("alice", session_id)
+    mcp_farm.clock.advance(timedelta(minutes=16))
+    assert await mcp_farm.services.leases.sweep_expired() == [session_id]
+    assert mcp_farm.adb.phones[PIXEL].cleared_packages == [SAMPLE_PACKAGE]
+
+
+async def test_a_release_cancelled_during_the_clear_still_ends_in_maintenance(
+    mcp_farm: McpFarm,
+) -> None:
+    session_id = await mcp_farm.reserve("alice")
+    await mcp_farm.install_build("alice", session_id)
+    started = asyncio.Event()
+
+    async def hang(serial: object, package_id: object) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    mcp_farm.adb.clear_data = hang  # type: ignore[method-assign]
+    release = asyncio.create_task(mcp_farm.services.leases.release(SessionId(session_id)))
+    await started.wait()
+    release.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await release
+    devices = await mcp_farm.services.registry.list_devices()
+    assert {d.id: d.status.value for d in devices}["dev-pixel_7"] == "maintenance"
+
+
+async def test_uninstall_reset_forgets_the_package_when_the_policy_allows_it(
+    mcp_farm: McpFarm,
+) -> None:
+    object.__setattr__(mcp_farm.services, "reset_modes", frozenset(ResetMode))
+    session_id = await mcp_farm.reserve("alice")
+    await mcp_farm.install_build("alice", session_id)
+    await mcp_farm.ok("alice", "app.reset", session_id=session_id, mode="uninstall")
+    assert SAMPLE_PACKAGE not in mcp_farm.adb.phones[PIXEL].installed_packages
+    assert mcp_farm.services.installed_packages[PIXEL] == set()
+    assert session_id not in mcp_farm.services.installed
+
+
+async def test_install_audit_row_names_the_build(mcp_farm: McpFarm) -> None:
+    session_id = await mcp_farm.reserve("alice")
+    build_id = await mcp_farm.install_build("alice", session_id)
+    rows = await _audit_rows(mcp_farm, "app.install")
+    assert rows == [("alice", "app.install", session_id, build_id)]
 
 
 async def test_a_build_that_cannot_be_audited_is_cancelled(mcp_farm: McpFarm) -> None:
@@ -152,3 +219,14 @@ async def test_a_build_that_cannot_be_audited_is_cancelled(mcp_farm: McpFarm) ->
     assert error["code"] == "audit_unavailable"
     job = await mcp_farm.services.jobs.get_job(JobId("job-1"), "alice")
     assert job.state.value == "cancelled"
+
+
+async def _audit_rows(farm: McpFarm, action: str) -> list[tuple[object, ...]]:
+    async with (
+        aiosqlite.connect(farm.db_path) as conn,
+        conn.execute(
+            "SELECT actor, action, session_id, build_id FROM audit_events WHERE action = ?",
+            (action,),
+        ) as cursor,
+    ):
+        return [tuple(row) for row in await cursor.fetchall()]

@@ -17,6 +17,7 @@ SCHEMAS: dict[str, tuple[set[str], set[str]]] = {
     "device.list": (set(), {"filters"}),
     "device.reserve": ({"strategy"}, {"requirements", "device_id"}),
     "device.release": ({"session_id"}, set()),
+    "device.heartbeat": ({"session_id"}, set()),
     "device.set_display": ({"session_id"}, {"font_scale", "density"}),
     "app.build": ({"source"}, set()),
     "app.get_build": ({"build_id"}, set()),
@@ -39,6 +40,7 @@ SCHEMAS: dict[str, tuple[set[str], set[str]]] = {
 # Arguments that make a session-bound call otherwise valid, so only the session can fail.
 SESSION_CALLS: dict[str, dict[str, Any]] = {
     "device.release": {},
+    "device.heartbeat": {},
     "device.set_display": {"font_scale": 1.2},
     "app.install": {"build_id": "build-1"},
     "app.launch": {},
