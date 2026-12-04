@@ -12,6 +12,7 @@ import aiosqlite
 import structlog
 
 from devicefarm.adb.parsers import DeviceIdentity
+from devicefarm.contracts.errors import DeviceUnavailable
 from devicefarm.contracts.ids import AdbSerial, DeviceId, SessionId
 from devicefarm.contracts.models import Device, Lease
 from devicefarm.contracts.protocols import Clock
@@ -93,6 +94,14 @@ class DeviceRegistry:
         # A phone that comes back keeps its lease (status leased); maintenance is an operator
         # decision, so only an operator clears it.
         now = self._now()
+        # devices.adb_serial has no UNIQUE constraint, so another record that still holds
+        # this address (its phone left) is moved off it here, in the same transaction.
+        await self._conn.execute(
+            "UPDATE devices SET adb_serial = 'lost:' || hardware_serial, "
+            "status = CASE WHEN status = 'maintenance' THEN 'maintenance' ELSE 'offline' END "
+            "WHERE adb_serial = ? AND hardware_serial != ?",
+            (adb_serial, identity.hardware_serial),
+        )
         await self._conn.execute(
             "INSERT INTO devices (id, hardware_serial, adb_serial, model, manufacturer, "
             "api_level, abi, status, health, last_seen_at) "
@@ -128,21 +137,34 @@ class DeviceRegistry:
         `state` must be OFFLINE or UNAUTHORIZED. Returns None when no record has that
         serial: an unauthorized phone cannot be read, so its hardware serial is unknown
         and it cannot be registered yet.
+
+        Raises:
+            DeviceUnavailable: More than one record holds `adb_serial`.
         """
-        cursor = await self._conn.execute(
-            "UPDATE devices SET status = ?, last_seen_at = ? "
-            "WHERE adb_serial = ? AND status != 'maintenance'",
-            (DeviceStatus(state.value), self._now(), adb_serial),
+        device = await self._find_by_adb_serial(adb_serial)
+        if device is None:
+            return None
+        await self._conn.execute(
+            "UPDATE devices SET status = CASE WHEN status = 'maintenance' THEN status "
+            "ELSE ? END, last_seen_at = ? WHERE id = ?",
+            (DeviceStatus(state.value), self._now(), device.id),
         )
-        return await self._after_update(cursor.rowcount, adb_serial, state)
+        return await self._finish_update(device, state)
 
     async def record_unhealthy(self, adb_serial: AdbSerial) -> Device | None:
-        """Mark the known phone at `adb_serial` unhealthy; None when it is unknown."""
-        cursor = await self._conn.execute(
-            "UPDATE devices SET health = 'unhealthy', last_seen_at = ? WHERE adb_serial = ?",
-            (self._now(), adb_serial),
+        """Mark the known phone at `adb_serial` unhealthy; None when it is unknown.
+
+        Raises:
+            DeviceUnavailable: More than one record holds `adb_serial`.
+        """
+        device = await self._find_by_adb_serial(adb_serial)
+        if device is None:
+            return None
+        await self._conn.execute(
+            "UPDATE devices SET health = 'unhealthy', last_seen_at = ? WHERE id = ?",
+            (self._now(), device.id),
         )
-        return await self._after_update(cursor.rowcount, adb_serial, AdbConnectionState.DEVICE)
+        return await self._finish_update(device, AdbConnectionState.DEVICE)
 
     async def mark_absent(self, listed: set[AdbSerial]) -> list[Device]:
         """Mark every record whose adb serial is not in `listed` offline."""
@@ -158,21 +180,24 @@ class DeviceRegistry:
         await self._conn.commit()
         return marked
 
-    async def _after_update(
-        self, rowcount: int, adb_serial: AdbSerial, state: AdbConnectionState
-    ) -> Device | None:
-        if rowcount == 0:
-            await self._conn.commit()
-            return None
+    async def _find_by_adb_serial(self, adb_serial: AdbSerial) -> Device | None:
         async with self._conn.execute(
             _SELECT_ALL + "WHERE adb_serial = ?", (adb_serial,)
         ) as cursor:
-            row = await cursor.fetchone()
-        device = _device_from_row(row) if row is not None else None
-        if device is not None:
-            await self._observe(device, state, None)
+            rows = list(await cursor.fetchall())
+        if len(rows) > 1:
+            raise DeviceUnavailable(
+                f"{len(rows)} device records hold adb serial {adb_serial}; "
+                "an operator must resolve the duplicate before this phone can be tracked",
+                {"adb_serial": adb_serial},
+            )
+        return _device_from_row(rows[0]) if rows else None
+
+    async def _finish_update(self, device: Device, state: AdbConnectionState) -> Device:
+        updated = await self._get_by_hardware_serial(device.hardware_serial)
+        await self._observe(updated, state, None)
         await self._conn.commit()
-        return device
+        return updated
 
     async def _quarantine(self, existing: Device, claimant: AdbSerial) -> Device:
         _log.warning(
@@ -198,13 +223,13 @@ class DeviceRegistry:
         return _device_from_row(row) if row is not None else None
 
     async def _get_by_hardware_serial(self, hardware_serial: str) -> Device:
-        async with self._conn.execute(
-            _SELECT_ALL + "WHERE hardware_serial = ?", (hardware_serial,)
-        ) as cursor:
-            row = await cursor.fetchone()
-        if row is None:
-            raise LookupError(hardware_serial)
-        return _device_from_row(row)
+        device = await self._find_by_hardware_serial(hardware_serial)
+        if device is None:
+            raise DeviceUnavailable(
+                f"device record {hardware_serial} vanished during an update; retry the pass",
+                {"hardware_serial": hardware_serial},
+            )
+        return device
 
     async def _observe(
         self, device: Device, state: AdbConnectionState, battery_level: int | None

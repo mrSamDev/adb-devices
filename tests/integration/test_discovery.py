@@ -8,10 +8,10 @@ from pathlib import Path
 import aiosqlite
 import pytest
 
-from devicefarm.contracts.errors import AdbCommandFailed
+from devicefarm.contracts.errors import AdbCommandFailed, DeviceUnavailable
 from devicefarm.contracts.ids import AdbSerial, DeviceId, SessionId
 from devicefarm.contracts.models import AdbAddress, BatteryStatus
-from devicefarm.contracts.states import DeviceHealth, DeviceStatus
+from devicefarm.contracts.states import AdbConnectionState, DeviceHealth, DeviceStatus
 from devicefarm.db.connection import migrate, open_database
 from devicefarm.db.leases import acquire_lease
 from devicefarm.discovery.registry import DeviceRegistry
@@ -388,3 +388,46 @@ async def test_a_phone_moves_its_record_only_when_the_old_transport_is_gone(
 
     [device] = await registry.list_devices()
     assert (device.adb_serial, device.status) == (moved, DeviceStatus.AVAILABLE)
+
+
+async def test_a_phone_taking_an_address_another_phone_held_does_not_leave_it_available(
+    adb: ScriptedAdb, discovery: DiscoveryService, registry: DeviceRegistry
+) -> None:
+    adb.listing = listing(f"{GALAXY} device")
+    await discovery.reconcile()
+    adb.phones[GALAXY] = load_phone("redmi_note_12")
+    adb.listing = listing(f"{GALAXY} device")
+
+    await discovery.reconcile()
+
+    devices = {d.hardware_serial: d for d in await registry.list_devices()}
+    assert devices["SYNTHREDMI0001"].adb_serial == GALAXY
+    assert devices["SYNTHGALAXY0001"].status is DeviceStatus.OFFLINE
+    assert devices["SYNTHGALAXY0001"].adb_serial != GALAXY
+
+    adb.phones[GALAXY].getprop = "garbage\n"
+    await discovery.reconcile()
+    devices = {d.hardware_serial: d for d in await registry.list_devices()}
+    assert devices["SYNTHREDMI0001"].health is DeviceHealth.UNHEALTHY
+    assert devices["SYNTHGALAXY0001"].health is DeviceHealth.HEALTHY
+
+
+async def test_two_records_on_one_adb_serial_is_an_error_not_a_coin_flip(
+    registry: DeviceRegistry, db: aiosqlite.Connection
+) -> None:
+    for serial in ("A", "B"):
+        await db.execute(
+            "INSERT INTO devices (id, hardware_serial, adb_serial, model, manufacturer, "
+            "api_level, abi, status, health, last_seen_at) "
+            "VALUES (?, ?, 'DUP', 'm', 'x', 34, 'arm64-v8a', 'available', 'healthy', "
+            "'2026-12-04T09:00:00+00:00')",
+            (serial, serial),
+        )
+    await db.commit()
+
+    with pytest.raises(DeviceUnavailable) as err:
+        await registry.record_unhealthy(AdbSerial("DUP"))
+    assert err.value.details["adb_serial"] == "DUP"
+    with pytest.raises(DeviceUnavailable):
+        await registry.record_unreachable(AdbSerial("DUP"), AdbConnectionState.OFFLINE)
+    assert {d.health for d in await registry.list_devices()} == {DeviceHealth.HEALTHY}
