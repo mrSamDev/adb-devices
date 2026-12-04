@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hmac
+
 import pytest
 from pydantic import SecretStr
 
@@ -55,3 +57,16 @@ def test_short_tokens_are_refused_at_construction() -> None:
 
 def test_repr_does_not_leak_tokens() -> None:
     assert TOKEN_A not in repr(make())
+
+
+def test_every_token_is_compared_even_after_a_match(monkeypatch: pytest.MonkeyPatch) -> None:
+    compared: list[bytes] = []
+    real = hmac.compare_digest
+
+    def spy(a: bytes, b: bytes) -> bool:
+        compared.append(b)
+        return real(a, b)
+
+    monkeypatch.setattr("devicefarm.security.auth.hmac.compare_digest", spy)
+    assert make().authenticate(f"Bearer {TOKEN_A}") == "alice"
+    assert sorted(compared) == [TOKEN_A.encode(), TOKEN_B.encode()]
