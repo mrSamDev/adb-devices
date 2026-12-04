@@ -129,6 +129,11 @@ class SubprocessRunner:
         return stdout
 
     def _argv(self, command: AdbCommand) -> list[str]:
+        if any("\x00" in item for item in (*command.args, command.serial or "")):
+            raise AdbCommandFailed(
+                "adb arguments must not contain NUL bytes",
+                {"operation": command.operation.value, "serial": command.serial},
+            )
         argv = [str(self._adb_path)]
         if command.serial is not None:
             if not _SERIAL.fullmatch(command.serial):

@@ -135,3 +135,22 @@ async def test_child_in_another_session_holding_stdout_cannot_hang_cleanup(
     finally:
         if pid_file.exists():
             os.kill(int(pid_file.read_text()), 9)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        AdbCommand(AdbOperation.SHELL, ("input", "text", "a\x00z"), AdbSerial("S1")),
+        AdbCommand(AdbOperation.CONNECT, ("10.0.0.5\x00:1",)),
+        AdbCommand(AdbOperation.SHELL, ("true",), AdbSerial("S\x001")),
+    ],
+)
+async def test_nul_bytes_in_any_argument_are_rejected_before_spawn(
+    tmp_path: Path, command: AdbCommand
+) -> None:
+    marker = tmp_path / "ran"
+    runner = SubprocessRunner(script(tmp_path, f"touch {marker}\n"))
+    with pytest.raises(AdbCommandFailed) as err:
+        await runner.run(command)
+    assert "NUL" in err.value.message
+    assert not marker.exists()
