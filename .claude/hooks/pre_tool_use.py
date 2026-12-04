@@ -17,23 +17,41 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-import wp_guard  # noqa: E402
+import wp_guard
 
 FORBIDDEN_CONTENT = [
-    (re.compile(r"shell\s*=\s*True"), "shell=True is forbidden; use adb/runner.py (create_subprocess_exec)"),
+    (
+        re.compile(r"shell\s*=\s*True"),
+        "shell=True is forbidden; use adb/runner.py (create_subprocess_exec)",
+    ),
     (re.compile(r"\bos\.(system|popen)\("), "os.system/os.popen are forbidden"),
-    (re.compile(r"create_subprocess_shell|subprocess\.getoutput"), "shell-based subprocess APIs are forbidden"),
+    (
+        re.compile(r"create_subprocess_shell|subprocess\.getoutput"),
+        "shell-based subprocess APIs are forbidden",
+    ),
     (re.compile(r"\b(eval|exec)\("), "eval/exec are forbidden"),
 ]
 BASH_BLOCK = [
     (re.compile(r"git\s+push\b.*(--force|-f\b)"), "force-push is not allowed"),
     (re.compile(r"--no-verify|--no-gpg-sign"), "do not bypass pre-commit hooks"),
-    (re.compile(r"git\s+(reset\s+--hard|clean\s+-[a-z]*f)"), "destructive git command; ask the Integrator"),
+    (
+        re.compile(r"git\s+(reset\s+--hard|clean\s+-[a-z]*f)"),
+        "destructive git command; ask the Integrator",
+    ),
     (re.compile(r"\brm\s+-[a-z]*r[a-z]*f?\s+(/|~|\$HOME|\.\.?)(\s|$)"), "dangerous rm"),
-    (re.compile(r"\bgit\s+merge\b|\bgh\s+pr\s+merge\b"), "agents never merge; the Integrator merges"),
-    (re.compile(r"pytest\b.*-m\s+[\"']?hardware"), "hardware tests are human-only; mark them 'not run'"),
+    (
+        re.compile(r"\bgit\s+merge\b|\bgh\s+pr\s+merge\b"),
+        "agents never merge; the Integrator merges",
+    ),
+    (
+        re.compile(r"pytest\b.*-m\s+[\"']?hardware"),
+        "hardware tests are human-only; mark them 'not run'",
+    ),
     (re.compile(r"\bcurl\b.*\|\s*(ba)?sh"), "never pipe downloads to a shell"),
-    (re.compile(r"\badb\b[^|;&]*\b(shell|exec-out|push|pull|reboot|root)\b"), "agents must not drive adb directly; go through the farm"),
+    (
+        re.compile(r"\badb\b[^|;&]*\b(shell|exec-out|push|pull|reboot|root)\b"),
+        "agents must not drive adb directly; go through the farm",
+    ),
 ]
 
 
@@ -54,7 +72,10 @@ def main() -> None:
         path = inp.get("file_path") or inp.get("notebook_path") or ""
         if reason := wp_guard.check(path):
             deny(reason)
-        guard_dirs = (str(wp_guard.ROOT / "tools") + "/", str(wp_guard.ROOT / ".claude/hooks") + "/")
+        guard_dirs = (
+            str(wp_guard.ROOT / "tools") + "/",
+            str(wp_guard.ROOT / ".claude/hooks") + "/",
+        )
         if path.endswith(".py") and not path.startswith(guard_dirs):
             text = inp.get("content") or inp.get("new_string") or ""
             text += "".join(e.get("new_string", "") for e in inp.get("edits", []))

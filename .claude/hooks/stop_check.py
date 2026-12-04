@@ -29,7 +29,13 @@ def main() -> None:
     if not report.exists():
         return  # still working; the report is required only at PR time (see /finish-wp)
     text = report.read_text()
-    for section in ("## Built", "## Faked", "## Open issues", "## Contract requests", "## Hardware status"):
+    for section in (
+        "## Built",
+        "## Faked",
+        "## Open issues",
+        "## Contract requests",
+        "## Hardware status",
+    ):
         if section not in text:
             print(f"docs/reports/WP-{wp}.md is missing section '{section}'", file=sys.stderr)
             sys.exit(2)

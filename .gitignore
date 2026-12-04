@@ -8,7 +8,7 @@ __pycache__/
 .coverage
 htmlcov/
 dist/
-build/
+/build/
 *.egg-info/
 
 # never commit secrets or device data

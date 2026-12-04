@@ -10,7 +10,9 @@ repos:
     rev: v5.0.0
     hooks:
       - id: trailing-whitespace
+        exclude: ^tests/fixtures/  # recorded output stays byte-exact
       - id: end-of-file-fixer
+        exclude: ^tests/fixtures/  # recorded output stays byte-exact
       - id: check-yaml
       - id: check-toml
       - id: check-json
@@ -23,12 +25,13 @@ repos:
       - id: detect-private-key
       - id: debug-statements
       - id: mixed-line-ending
+        exclude: ^tests/fixtures/  # recorded output stays byte-exact
         args: [--fix=lf]
       - id: no-commit-to-branch
         args: [--branch, main]
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.8.4
+    rev: v0.17.6
     hooks:
       - id: ruff
         args: [--fix, --exit-non-zero-on-fix]
@@ -69,18 +72,21 @@ repos:
       - id: wp-ownership
         name: WP path ownership (.devicefarm-ownership.json)
         entry: python3 tools/wp_guard.py
+        stages: [pre-commit]
         language: system
         pass_filenames: true
 
       - id: forbidden-patterns
         name: Device-farm forbidden patterns
         entry: python3 tools/check_forbidden.py
+        stages: [pre-commit]
         language: system
         types_or: [python, markdown]
 
       - id: mypy
         name: mypy --strict
         entry: uv run mypy
+        stages: [pre-commit]
         language: system
         types: [python]
         files: ^src/

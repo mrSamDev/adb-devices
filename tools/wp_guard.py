@@ -28,7 +28,7 @@ def load_config() -> dict:
 
 def current_branch() -> str:
     try:
-        out = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        out = subprocess.run(
             ["git", "branch", "--show-current"],  # noqa: S607
             cwd=ROOT,
             capture_output=True,
@@ -66,7 +66,7 @@ def _matches(rel: str, prefix: str) -> bool:
     return rel == prefix or (prefix.endswith("/") and rel.startswith(prefix))
 
 
-def check(path: str | Path, wp: str | None = None) -> str | None:
+def check(path: str | Path, wp: str | None = None) -> str | None:  # noqa: PLR0911  # one return per rule, in precedence order
     """Return None if editing `path` is allowed, else a human-readable reason."""
     cfg = load_config()
     wp = wp or active_wp()
