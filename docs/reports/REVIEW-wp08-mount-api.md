@@ -120,4 +120,5 @@ leaves no thread").
 - `wp/08-mcp-server`: **APPROVE** — commit the report, then merge.
 - `architect/mount-api`: **REQUEST CHANGES** — rebase onto `main` so `268ffe0` survives, drop
   the unverifiable "approved by the Integrator" claim, and list the three unowned-file edits
-  in `docs/reports/WP-01.md`. Nothing here needs a security reviewer re-run beyond the delta.
+  in `docs/reports/WP-01.md`. The security reviewer should see both deltas; this review is
+  not that sign-off.
