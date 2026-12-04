@@ -15,3 +15,6 @@ def fake_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("FAKE_DOCKER_LOG", str(tmp_path / "docker.log"))
     monkeypatch.setenv("FAKE_DOCKER_MODE", "ok")
     return script
+
+
+from tests.integration.api_farm import build_provider, farm  # noqa: E402, F401  # fixtures
