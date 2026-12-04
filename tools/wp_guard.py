@@ -3,9 +3,12 @@
 Shared by the Claude Code PreToolUse hook and the pre-commit hook so both
 enforce the same ownership rules from `.devicefarm-ownership.json`.
 
-The active WP comes from the branch name `wp/NN-slug`, or the `DF_WP`
-environment variable. Branches `architect/*` act as WP01. Any other branch
-(e.g. main) may not edit frozen paths.
+The active WP comes from the branch name `wp/NN-slug`; `architect/*` acts as WP01.
+`DF_WP` is used only when the branch names no WP (CI's detached HEAD). Paths are
+resolved before matching; paths outside this worktree are denied except temp dirs.
+
+This is advisory: an agent with a shell can bypass local hooks. The CI ownership
+check on the PR diff is the real control.
 """
 
 from __future__ import annotations
@@ -15,11 +18,13 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = ROOT / ".devicefarm-ownership.json"
 BRANCH_RE = re.compile(r"^wp/(\d{2})-")
+TEMP_ROOT = Path(tempfile.gettempdir()).resolve()
 
 
 def load_config() -> dict:
@@ -27,39 +32,58 @@ def load_config() -> dict:
 
 
 def current_branch() -> str:
+    lines = _git_lines("branch", "--show-current")
+    return lines[0].strip() if lines else ""
+
+
+def _git_lines(*args: str) -> list[str]:
     try:
-        out = subprocess.run(
-            ["git", "branch", "--show-current"],  # noqa: S607
+        out = subprocess.run(  # noqa: S603  # fixed git argv, no shell
+            ["git", *args],  # noqa: S607
             cwd=ROOT,
             capture_output=True,
             text=True,
             check=False,
             timeout=5,
         )
-        return out.stdout.strip()
     except (OSError, subprocess.SubprocessError):
-        return ""
+        return []
+    return out.stdout.splitlines()
+
+
+def worktrees() -> list[Path]:
+    """Every checkout of this repository, from `git worktree list --porcelain`."""
+    prefix = "worktree "
+    return [
+        Path(line.removeprefix(prefix)).resolve()
+        for line in _git_lines("worktree", "list", "--porcelain")
+        if line.startswith(prefix)
+    ]
 
 
 def active_wp() -> str | None:
-    env = os.environ.get("DF_WP")
-    if env:
-        return env.zfill(2)
+    """WP from the branch; DF_WP is honoured only when the branch names none.
+
+    CI checks out a detached HEAD, so it passes the PR branch's WP in DF_WP. A local
+    session on a WP branch cannot use DF_WP to borrow another WP's paths.
+    """
     branch = current_branch()
     if branch.startswith("architect/"):
         return "01"
     m = BRANCH_RE.match(branch)
-    return m.group(1) if m else None
+    if m:
+        return m.group(1)
+    env = os.environ.get("DF_WP")
+    return env.zfill(2) if env else None
 
 
-def _rel(path: str | Path) -> str:
-    p = Path(path)
-    if p.is_absolute():
-        try:
-            p = p.resolve().relative_to(ROOT)
-        except ValueError:
-            return str(p)  # outside the repo: caller decides
-    return p.as_posix()
+def _outside_root_reason(resolved: Path) -> str | None:
+    for tree in worktrees():
+        if tree != ROOT and resolved.is_relative_to(tree):
+            return f"{resolved} is in another worktree ({tree}); edit only this one."
+    if resolved.is_relative_to(TEMP_ROOT):
+        return None
+    return f"{resolved} is outside this worktree ({ROOT}) and not a temp/scratchpad path."
 
 
 def _matches(rel: str, prefix: str) -> bool:
@@ -70,10 +94,11 @@ def check(path: str | Path, wp: str | None = None) -> str | None:  # noqa: PLR09
     """Return None if editing `path` is allowed, else a human-readable reason."""
     cfg = load_config()
     wp = wp or active_wp()
-    rel = _rel(path)
-
-    if rel.startswith("/") or rel.startswith(".."):
-        return None  # outside this repo; not our concern
+    # Resolve so `adb/../contracts/x.py` and symlinks are judged by where they land.
+    resolved = (ROOT / Path(path)).resolve()
+    if not resolved.is_relative_to(ROOT):
+        return _outside_root_reason(resolved)
+    rel = resolved.relative_to(ROOT).as_posix()
     if rel.startswith(".git/"):
         return "never edit .git/ directly"
 
@@ -87,7 +112,7 @@ def check(path: str | Path, wp: str | None = None) -> str | None:  # noqa: PLR09
     if wp is None:
         return (
             f"No active work package (branch must be wp/NN-slug or architect/*; "
-            f"got '{current_branch() or 'detached'}'). Set DF_WP=NN to override."
+            f"got '{current_branch() or 'detached'}'). Ask the Integrator."
         )
     if wp in cfg["unrestricted_wps"]:
         return None
