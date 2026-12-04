@@ -54,6 +54,15 @@ def screen_png(width: int = 1080, height: int = 2400) -> bytes:
     return buffer.getvalue()
 
 
+def screen_png_with_dot() -> bytes:
+    """The screen with a 10x10 black square at (10, 100), the only difference."""
+    image = Image.open(BytesIO(screen_png()))
+    image.paste((0, 0, 0), (10, 100, 20, 110))
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
 class McpFarm:
     """In-process MCP clients for named callers over one shared set of services."""
 

@@ -14,6 +14,7 @@ from devicefarm.contracts.errors import ConfigInvalid
 from devicefarm.mcp.apps import register_app_tools
 from devicefarm.mcp.devices import register_device_tools
 from devicefarm.mcp.errors import failure_result
+from devicefarm.mcp.evidence import register_evidence_tools
 from devicefarm.mcp.services import McpServices
 from devicefarm.mcp.sessions import SessionGate
 from devicefarm.mcp.ui import register_ui_tools
@@ -61,6 +62,7 @@ def create_mcp_server(services: McpServices, caller: str) -> FarmMcpServer:
     register_device_tools(server, services, gate, caller)
     register_app_tools(server, services, gate, caller)
     register_ui_tools(server, services, gate)
+    register_evidence_tools(server, services, gate, caller)
     return server
 
 

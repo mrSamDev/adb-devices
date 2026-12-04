@@ -21,6 +21,8 @@ ArtifactArg = Annotated[ArtifactId, Field(min_length=1, max_length=128)]
 DeviceArg = Annotated[DeviceId, Field(min_length=1, max_length=128)]
 BuildArg = Annotated[BuildId, Field(min_length=1, max_length=128)]
 MAX_LABEL_CHARS = 100
+MAX_LOG_BYTES = 65_536
+MAX_LOG_TAGS = 20
 LabelArg = Annotated[str, Field(min_length=1, max_length=MAX_LABEL_CHARS, pattern=r"^[ -~]+$")]
 
 
