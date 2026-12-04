@@ -7,14 +7,12 @@ import shutil
 import stat
 from pathlib import Path
 
-from devicefarm.build.files import copy_regular
+from devicefarm.build.files import MAX_APK_BYTES, MAX_LOG_BYTES, copy_regular
 from devicefarm.build.paths import require_private_root, resolve_within, validate_build_id
 from devicefarm.contracts.errors import BuildFailed
 from devicefarm.contracts.ids import BuildId
 from devicefarm.contracts.models import BuildManifest, BuildOutput
 
-MAX_APK_BYTES = 1024 * 1024 * 1024
-MAX_LOG_BYTES = 8 * 1024 * 1024
 _READ_ONLY_FILE = stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH
 _READ_ONLY_DIR = _READ_ONLY_FILE | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
 
@@ -61,7 +59,6 @@ class BuildStore:
         manifest = output.manifest
         validate_build_id(manifest.build_id)
         target = resolve_within(self._root / manifest.build_id, self._root, "build_id")
-        target.parent.mkdir(parents=True, exist_ok=True)
         try:
             target.mkdir()
         except FileExistsError as err:

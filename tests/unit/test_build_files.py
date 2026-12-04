@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from devicefarm.build import files
 from devicefarm.build.files import copy_regular, read_regular, require_exact_files
 from devicefarm.contracts.errors import BuildFailed
 
@@ -65,3 +66,24 @@ def test_exact_files_rejects_total_size_over_cap(tmp_path: Path) -> None:
     require_exact_files(tmp_path, ("a", "b"), 6)
     with pytest.raises(BuildFailed):
         require_exact_files(tmp_path, ("a", "b"), 5)
+
+
+def test_copy_fails_and_cleans_up_when_the_file_grows_past_the_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "src"
+    source.write_bytes(b"x" * 10)
+    # Simulates a file that passed the size check at open and kept being appended to.
+    real_open = files._open_regular
+    monkeypatch.setattr(
+        files, "_open_regular", lambda path, _max, dir_fd=None: real_open(path, 100, dir_fd)
+    )
+    with pytest.raises(BuildFailed):
+        copy_regular(source, tmp_path / "dst", 5)
+    assert not (tmp_path / "dst").exists()
+
+
+@pytest.mark.parametrize("relative", [".", ""])
+def test_source_that_is_the_root_itself_is_a_typed_error(tmp_path: Path, relative: str) -> None:
+    with pytest.raises(BuildFailed):
+        copy_regular(tmp_path / relative, tmp_path / "dst", 100, source_root=tmp_path)

@@ -113,9 +113,16 @@ def test_proxy_becomes_environment_and_bad_proxy_is_rejected(tmp_path: Path) -> 
         docker_create_argv("docker", replace(spec, https_proxy="http://x --privileged"))
     with pytest.raises(ConfigInvalid):
         docker_create_argv("docker", replace(spec, https_proxy="http://proxy"))
+    for bad_port in ("0", "65536", "99999"):
+        with pytest.raises(ConfigInvalid):
+            docker_create_argv("docker", replace(spec, https_proxy=f"http://proxy:{bad_port}"))
+    docker_create_argv("docker", replace(spec, https_proxy="http://proxy:65535"))
 
 
-@pytest.mark.parametrize("image", ["gradle:8", "x@sha256:abc", "x@sha256:" + "A" * 64, " "])
+@pytest.mark.parametrize(
+    "image",
+    ["gradle:8", "x@sha256:abc", "x@sha256:" + "A" * 64, " ", "--privileged@sha256:" + "a" * 64],
+)
 def test_unpinned_image_is_rejected(image: str) -> None:
     with pytest.raises(ConfigInvalid):
         validate_image(image)

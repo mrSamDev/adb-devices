@@ -1,6 +1,8 @@
+import asyncio
 import hashlib
 import json
 import os
+import threading
 from dataclasses import replace
 from pathlib import Path
 
@@ -433,3 +435,46 @@ def test_factory_rejects_roots_other_users_can_write(tmp_path: Path, mode: int) 
     with pytest.raises(ConfigInvalid) as err:
         create_android_native(settings)
     assert err.value.details["directory"] == str(settings.output_root)
+
+
+@pytest.mark.parametrize("project_file", ["", "."])
+async def test_prebuilt_project_file_naming_the_worktree_is_a_typed_error(
+    tmp_path: Path, project_file: str
+) -> None:
+    with pytest.raises(BuildFailed):
+        await PrebuiltProvider(settings_for(tmp_path)).build(
+            request_for(tmp_path, project_file=project_file)
+        )
+
+
+async def test_log_path_that_is_a_directory_is_a_typed_error(tmp_path: Path) -> None:
+    request = request_for(tmp_path)
+    settings = settings_for(tmp_path)
+    (tmp_path / "logs" / "b1.log").mkdir()
+    with pytest.raises(BuildFailed):
+        await AndroidNativeProvider(settings).build(request)
+
+
+async def test_prebuilt_cancel_waits_for_the_copy_thread_and_removes_its_apk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = request_for(tmp_path, project_file="a.apk")
+    (request.worktree / "a.apk").write_bytes(b"apk")
+    settings = settings_for(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_copy(source: Path, target: Path, *_: object) -> str:
+        started.set()
+        release.wait()
+        target.write_bytes(b"late")
+        return "0" * 64
+
+    monkeypatch.setattr("devicefarm.build.providers.copy_regular", slow_copy)
+    task = asyncio.create_task(PrebuiltProvider(settings).build(request))
+    await asyncio.to_thread(started.wait)
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not (request.output_dir / "app.apk").exists()

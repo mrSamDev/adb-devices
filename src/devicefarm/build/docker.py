@@ -10,6 +10,7 @@ from typing import Final
 
 import structlog
 
+from devicefarm.build.files import MAX_LOG_BYTES
 from devicefarm.build.paths import validate_build_id
 from devicefarm.build.process import ProcessResult, ProcessTimeout, run_process
 from devicefarm.contracts.errors import BuildFailed, BuildTimeout, ConfigInvalid
@@ -19,12 +20,12 @@ _MEMORY_PATTERN: Final = re.compile(r"^[1-9][0-9]*[mg]$")
 _NETWORK_PATTERN: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _FORBIDDEN_NETWORKS: Final = frozenset({"bridge", "host"})
 _PROXY_PATTERN: Final = re.compile(r"^https?://[A-Za-z0-9.-]+:[0-9]{1,5}$")
-_IMAGE_PATTERN: Final = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
+_IMAGE_PATTERN: Final = re.compile(r"^[^@\s-][^@\s]*@sha256:[0-9a-f]{64}$")
 _USER_PATTERN: Final = re.compile(r"^[1-9][0-9]*:[1-9][0-9]*$")
 _CREATE_TIMEOUT_SECONDS: Final = 60
 _REMOVE_TIMEOUT_SECONDS: Final = 30
-MAX_LOG_BYTES: Final = 4 * 1024 * 1024
 MAX_CPUS: Final = 64
+MAX_PORT: Final = 65535
 MAX_PIDS: Final = 32768
 
 logger = structlog.get_logger()
@@ -156,9 +157,10 @@ def docker_create_argv(docker_bin: str, spec: ContainerSpec) -> list[str]:
     validate_user(spec.user)
     environment: list[str] = []
     if spec.https_proxy is not None:
-        if not _PROXY_PATTERN.fullmatch(spec.https_proxy):
+        port = spec.https_proxy.rpartition(":")[2]
+        if not _PROXY_PATTERN.fullmatch(spec.https_proxy) or not 1 <= int(port) <= MAX_PORT:
             raise ConfigInvalid(
-                "https_proxy must look like http://host:port",
+                "https_proxy must look like http://host:port with a port from 1 to 65535",
                 {"field": "https_proxy", "value": spec.https_proxy[:100]},
             )
         environment.append(f"--env=HTTPS_PROXY={spec.https_proxy}")

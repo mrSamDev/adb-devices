@@ -27,7 +27,13 @@ from devicefarm.build.docker import (
     validate_network,
     validate_user,
 )
-from devicefarm.build.files import copy_regular, create_exclusive, read_regular, require_exact_files
+from devicefarm.build.files import (
+    MAX_APK_BYTES,
+    copy_regular,
+    create_exclusive,
+    read_regular,
+    require_exact_files,
+)
 from devicefarm.build.paths import (
     ensure_disjoint,
     require_private_root,
@@ -41,7 +47,6 @@ from devicefarm.contracts.states import Framework
 APK_NAME = "app.apk"
 TOOLCHAIN_NAME = "toolchain.txt"
 _AAPT2_TIMEOUT_SECONDS = 60
-MAX_APK_BYTES = 1024 * 1024 * 1024
 MAX_TOOLCHAIN_BYTES = 64 * 1024
 MAX_TOOLCHAIN_ENTRIES = 16
 _TOOLCHAIN_KEY: Final = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,31}$")
@@ -123,7 +128,12 @@ def _fresh_log_path(request: BuildRequest, settings: BuildSettings) -> Path:
     the link, not its target.
     """
     log = _log_path(request, settings)
-    log.unlink(missing_ok=True)
+    try:
+        log.unlink(missing_ok=True)
+    except (IsADirectoryError, PermissionError) as err:
+        raise BuildFailed(
+            f"log path {log} is a directory or not removable; remove it", {"path": str(log)}
+        ) from err
     return log
 
 
@@ -219,20 +229,23 @@ class PrebuiltProvider:
         resolve_within(worktree / request.project_file, worktree, "project_file")
         apk = output_dir / APK_NAME
         log = _fresh_log_path(request, self._settings)
-        created = False
+        copy = asyncio.create_task(
+            asyncio.to_thread(
+                copy_regular, worktree / request.project_file, apk, MAX_APK_BYTES, worktree
+            )
+        )
         try:
             async with asyncio.timeout(request.timeout_seconds):
-                await asyncio.to_thread(
-                    copy_regular, worktree / request.project_file, apk, MAX_APK_BYTES, worktree
-                )
-                created = True
+                await asyncio.shield(copy)
                 await asyncio.to_thread(
                     create_exclusive, log, f"prebuilt: copied {request.project_file}\n".encode()
                 )
                 manifest = await _manifest(request, self.framework, apk, self._settings, {})
         except BaseException as err:
-            # Only an APK this run created; an existing app.apk is not ours to delete.
-            if created:
+            # The copy thread cannot be cancelled; wait for it so an APK it writes after a
+            # timeout or cancel is removed. An app.apk this run did not create is kept.
+            await asyncio.wait({copy})
+            if not copy.cancelled() and copy.exception() is None:
                 apk.unlink(missing_ok=True)
             if isinstance(err, TimeoutError):
                 raise BuildTimeout(

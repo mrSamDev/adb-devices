@@ -13,10 +13,13 @@ import os
 import stat
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Final
+from typing import BinaryIO, Final
 
 from devicefarm.contracts.errors import BuildFailed
 
+MAX_APK_BYTES: Final = 1024 * 1024 * 1024
+# Matches the 4 MiB the runner keeps of a build's output, so a stored log is never larger.
+MAX_LOG_BYTES: Final = 4 * 1024 * 1024
 _CHUNK: Final = 1024 * 1024
 # O_NONBLOCK so opening a FIFO planted as a source file returns at once instead of
 # blocking a worker thread; fstat then rejects it as not a regular file.
@@ -82,20 +85,32 @@ def copy_regular(
         raise BuildFailed(
             f"cannot create {target}; remove it first", {"path": str(target)}
         ) from err
-    digest = hashlib.sha256()
     try:
         with os.fdopen(fd, "rb") as src, os.fdopen(out_fd, "wb") as dst:
-            while block := src.read(_CHUNK):
-                digest.update(block)
-                dst.write(block)
+            return _stream(src, dst, source, max_bytes)
     except BaseException:
         target.unlink(missing_ok=True)
         raise
+
+
+def _stream(src: BinaryIO, dst: BinaryIO, source: Path, max_bytes: int) -> str:
+    digest = hashlib.sha256()
+    copied = 0
+    while block := src.read(_CHUNK):
+        copied += len(block)
+        if copied > max_bytes:
+            raise BuildFailed(
+                f"{source} grew past {max_bytes} bytes while being copied", {"path": str(source)}
+            )
+        digest.update(block)
+        dst.write(block)
     return digest.hexdigest()
 
 
 def _open_beneath(root: Path, path: Path, max_bytes: int) -> int:
     parts = path.relative_to(root).parts
+    if not parts:
+        raise BuildFailed(f"{path} does not name a file under {root}", {"path": str(path)})
     dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         for part in parts[:-1]:
