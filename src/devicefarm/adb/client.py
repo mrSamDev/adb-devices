@@ -8,6 +8,7 @@ element is not a safe boundary by itself. Arguments that the host tool itself co
 
 from __future__ import annotations
 
+import asyncio
 import math
 import shlex
 from datetime import UTC, datetime
@@ -48,10 +49,12 @@ class SubprocessAdbClient:
 
     Args:
         runner: Starts the host tool; the only way this class touches a process.
+        apk_root: Directory every installable APK must live under (the build output root).
     """
 
-    def __init__(self, runner: CommandRunner) -> None:
+    def __init__(self, runner: CommandRunner, apk_root: Path) -> None:
         self._runner = runner
+        self._apk_root = apk_root
 
     async def _host(
         self,
@@ -143,15 +146,33 @@ class SubprocessAdbClient:
         await self._shell(serial, "settings", "put", "system", "font_scale", str(scale))
 
     async def install(self, serial: AdbSerial, apk: Path) -> None:
-        """Install or replace an APK; the path must be absolute so it cannot read as a flag."""
-        if not apk.is_absolute() or apk.suffix != ".apk":
-            raise AdbCommandFailed(
-                f"install needs an absolute path to an .apk file, got {apk}",
-                {"serial": serial, "operation": "install"},
-            )
+        """Install or replace an APK.
+
+        The path must already be in resolved form (no `..`, no symlink anywhere in it), be
+        an existing `.apk` file under the build root, and, being absolute, can never read
+        as an option.
+        """
+        checked = await asyncio.to_thread(self._checked_apk, apk, serial)
         await self._host(
-            AdbOperation.INSTALL, "-r", str(apk), serial=serial, timeout_seconds=_SLOW_SECONDS
+            AdbOperation.INSTALL, "-r", str(checked), serial=serial, timeout_seconds=_SLOW_SECONDS
         )
+
+    def _checked_apk(self, apk: Path, serial: AdbSerial) -> Path:
+        details = {"serial": serial, "operation": "install"}
+        try:
+            resolved = apk.resolve(strict=True)
+        except OSError as err:
+            raise AdbCommandFailed(
+                f"install needs an existing .apk file, got {apk}", details
+            ) from err
+        inside = resolved.is_relative_to(self._apk_root.resolve())
+        if resolved != apk or not inside or resolved.suffix != ".apk" or not resolved.is_file():
+            raise AdbCommandFailed(
+                f"install needs a resolved path to an .apk file under {self._apk_root} "
+                f"(no '..' or symlinks), got {apk}",
+                details,
+            )
+        return resolved
 
     async def uninstall(self, serial: AdbSerial, package_id: PackageId) -> None:
         """Remove a package."""

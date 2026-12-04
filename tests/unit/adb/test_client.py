@@ -39,7 +39,7 @@ class RecordingRunner:
 
 def client(*outputs: str | bytes) -> tuple[SubprocessAdbClient, RecordingRunner]:
     runner = RecordingRunner(*outputs)
-    return SubprocessAdbClient(runner), runner
+    return SubprocessAdbClient(runner, apk_root=Path("/srv/builds")), runner
 
 
 async def test_reads_use_one_serial_and_parse_recordings() -> None:
@@ -236,18 +236,57 @@ async def test_negative_coordinates_are_rejected(point: tuple[int, int]) -> None
     assert runner.commands == []
 
 
-async def test_install_passes_an_absolute_apk_path() -> None:
-    sdk, runner = client()
-    await sdk.install(SERIAL, Path("/srv/builds/b-1/app.apk"))
-    assert runner.argv == [("install", "-r", "/srv/builds/b-1/app.apk")]
+def apk_client(root: Path) -> tuple[SubprocessAdbClient, RecordingRunner]:
+    runner = RecordingRunner()
+    return SubprocessAdbClient(runner, apk_root=root), runner
 
 
-@pytest.mark.parametrize("apk", ["-r", "relative/app.apk", "/srv/app.txt"])
-async def test_install_rejects_paths_that_could_be_flags_or_not_apks(apk: str) -> None:
-    sdk, runner = client()
+@pytest.fixture
+def build_root(tmp_path: Path) -> Path:
+    root = tmp_path.resolve() / "builds"
+    (root / "b-1").mkdir(parents=True)
+    (root / "b-1" / "app.apk").write_bytes(b"x")
+    outside = tmp_path.resolve() / "outside.apk"
+    outside.write_bytes(b"x")
+    (root / "link.apk").symlink_to(outside)
+    (root / "app.txt").write_bytes(b"x")
+    (root / "dir.apk").mkdir()
+    return root
+
+
+async def test_install_passes_the_resolved_apk_path(build_root: Path) -> None:
+    sdk, runner = apk_client(build_root)
+    await sdk.install(SERIAL, build_root / "b-1" / "app.apk")
+    assert runner.argv == [("install", "-r", str(build_root / "b-1" / "app.apk"))]
+
+
+@pytest.mark.parametrize(
+    "relative",
+    ["../outside.apk", "link.apk", "app.txt", "dir.apk", "missing.apk", "b-1/../b-1/app.apk"],
+)
+async def test_install_rejects_traversal_symlinks_non_files_and_non_apks(
+    build_root: Path, relative: str
+) -> None:
+    sdk, runner = apk_client(build_root)
+    apk = build_root / relative
     with pytest.raises(AdbCommandFailed) as err:
+        await sdk.install(SERIAL, apk)
+    assert str(apk) in err.value.message
+    assert runner.commands == []
+
+
+@pytest.mark.parametrize("apk", ["/x/../../etc/a.apk", "relative/app.apk", "-r", "/etc/a.apk"])
+async def test_install_rejects_paths_outside_the_root(build_root: Path, apk: str) -> None:
+    sdk, runner = apk_client(build_root)
+    with pytest.raises(AdbCommandFailed):
         await sdk.install(SERIAL, Path(apk))
-    assert apk in err.value.message
+    assert runner.commands == []
+
+
+async def test_install_rejects_an_apk_outside_the_root(build_root: Path) -> None:
+    sdk, runner = apk_client(build_root / "b-1")
+    with pytest.raises(AdbCommandFailed):
+        await sdk.install(SERIAL, build_root / "link.apk")
     assert runner.commands == []
 
 
