@@ -348,3 +348,43 @@ async def test_observations_record_state_and_battery(
 )
 def test_wireless_address(serial: str, address: AdbAddress | None) -> None:
     assert wireless_address(AdbSerial(serial)) == address
+
+
+async def test_a_phone_claiming_anothers_serial_does_not_take_over_its_record(
+    adb: ScriptedAdb,
+    discovery: DiscoveryService,
+    registry: DeviceRegistry,
+    db: aiosqlite.Connection,
+    clock: FakeClock,
+) -> None:
+    adb.listing = listing(f"{PIXEL} device")
+    await discovery.reconcile()
+    await acquire_lease(
+        db, DeviceId("SYNTHPIXEL0001"), SessionId("s-1"), clock.now() + timedelta(minutes=15)
+    )
+    spoof = AdbSerial("192.168.50.99:40000")
+    adb.phones[spoof] = load_phone("pixel_7")
+    adb.listing = listing(f"{PIXEL} device", f"{spoof} device")
+
+    await discovery.reconcile()
+
+    [device] = await registry.list_devices()
+    assert device.adb_serial == PIXEL
+    assert device.status is DeviceStatus.MAINTENANCE
+    assert device.lease is not None
+    assert device.lease.lease_id == "s-1"
+
+
+async def test_a_phone_moves_its_record_only_when_the_old_transport_is_gone(
+    adb: ScriptedAdb, discovery: DiscoveryService, registry: DeviceRegistry
+) -> None:
+    adb.listing = listing(f"{GALAXY} device")
+    await discovery.reconcile()
+    moved = AdbSerial("192.168.50.77:41999")
+    adb.phones[moved] = adb.phones[GALAXY]
+    adb.listing = listing(f"{moved} device")
+
+    await discovery.reconcile()
+
+    [device] = await registry.list_devices()
+    assert (device.adb_serial, device.status) == (moved, DeviceStatus.AVAILABLE)

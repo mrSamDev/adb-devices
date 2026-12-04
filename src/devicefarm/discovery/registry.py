@@ -9,12 +9,15 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import aiosqlite
+import structlog
 
 from devicefarm.adb.parsers import DeviceIdentity
 from devicefarm.contracts.ids import AdbSerial, DeviceId, SessionId
 from devicefarm.contracts.models import Device, Lease
 from devicefarm.contracts.protocols import Clock
 from devicefarm.contracts.states import AdbConnectionState, DeviceHealth, DeviceStatus
+
+_log = structlog.get_logger()
 
 # Column order is what `_device_from_row` indexes.
 _SELECT_ALL = (
@@ -71,11 +74,22 @@ class DeviceRegistry:
         adb_serial: AdbSerial,
         health: DeviceHealth,
         battery_level: int | None,
+        listed: frozenset[AdbSerial],
     ) -> Device:
         """Insert or update the phone with this hardware serial.
 
-        A changed `adb_serial` updates the existing record instead of adding one.
+        A changed `adb_serial` updates the existing record instead of adding one, but only
+        when the record's old transport is absent from `listed`. If it is still listed,
+        two phones claim one `ro.serialno` (a clone or a spoof): the record stays where
+        it is, goes to maintenance for an operator, and the newcomer is not registered.
         """
+        existing = await self._find_by_hardware_serial(identity.hardware_serial)
+        if (
+            existing is not None
+            and existing.adb_serial != adb_serial
+            and existing.adb_serial in listed
+        ):
+            return await self._quarantine(existing, adb_serial)
         # A phone that comes back keeps its lease (status leased); maintenance is an operator
         # decision, so only an operator clears it.
         now = self._now()
@@ -159,6 +173,29 @@ class DeviceRegistry:
             await self._observe(device, state, None)
         await self._conn.commit()
         return device
+
+    async def _quarantine(self, existing: Device, claimant: AdbSerial) -> Device:
+        _log.warning(
+            "duplicate_hardware_serial",
+            device_id=existing.id,
+            registered_adb_serial=existing.adb_serial,
+            claimant_adb_serial=claimant,
+        )
+        await self._conn.execute(
+            "UPDATE devices SET status = 'maintenance', last_seen_at = ? WHERE id = ?",
+            (self._now(), existing.id),
+        )
+        device = await self._get_by_hardware_serial(existing.hardware_serial)
+        await self._observe(device, AdbConnectionState.DEVICE, None)
+        await self._conn.commit()
+        return device
+
+    async def _find_by_hardware_serial(self, hardware_serial: str) -> Device | None:
+        async with self._conn.execute(
+            _SELECT_ALL + "WHERE hardware_serial = ?", (hardware_serial,)
+        ) as cursor:
+            row = await cursor.fetchone()
+        return _device_from_row(row) if row is not None else None
 
     async def _get_by_hardware_serial(self, hardware_serial: str) -> Device:
         async with self._conn.execute(

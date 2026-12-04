@@ -83,15 +83,16 @@ class DiscoveryService:
         """
         await self._reconnect_offline()
         listed = parse_devices_l(await self._adb.devices_l())
+        serials = frozenset(info.serial for info in listed)
         devices: list[Device] = []
         unidentified: list[DeviceInfo] = []
         for info in listed:
-            device = await self._observe(info)
+            device = await self._observe(info, serials)
             if device is None:
                 unidentified.append(info)
             else:
                 devices.append(device)
-        await self._registry.mark_absent({info.serial for info in listed})
+        await self._registry.mark_absent(set(serials))
         return ReconcileReport(tuple(devices), tuple(unidentified))
 
     async def run(self, stop: asyncio.Event, interval_seconds: float) -> None:
@@ -107,7 +108,7 @@ class DiscoveryService:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(stop.wait(), interval_seconds)
 
-    async def _observe(self, info: DeviceInfo) -> Device | None:
+    async def _observe(self, info: DeviceInfo, listed: frozenset[AdbSerial]) -> Device | None:
         if info.state is not AdbConnectionState.DEVICE:
             return await self._registry.record_unreachable(info.serial, info.state)
         try:
@@ -115,18 +116,20 @@ class DiscoveryService:
         except DeviceFarmError as err:
             _log.warning("identify_failed", serial=info.serial, code=err.code)
             return await self._registry.record_unhealthy(info.serial)
-        return await self._probe(info.serial, identity)
+        return await self._probe(info.serial, identity, listed)
 
-    async def _probe(self, serial: AdbSerial, identity: DeviceIdentity) -> Device:
+    async def _probe(
+        self, serial: AdbSerial, identity: DeviceIdentity, listed: frozenset[AdbSerial]
+    ) -> Device:
         try:
             battery = await self._adb.battery_status(serial)
         except DeviceFarmError as err:
             _log.warning("health_probe_failed", serial=serial, code=err.code)
             return await self._registry.record_online(
-                identity, serial, DeviceHealth.UNHEALTHY, None
+                identity, serial, DeviceHealth.UNHEALTHY, None, listed
             )
         return await self._registry.record_online(
-            identity, serial, health_of(battery), battery.level_percent
+            identity, serial, health_of(battery), battery.level_percent, listed
         )
 
     async def _reconnect_offline(self) -> None:
