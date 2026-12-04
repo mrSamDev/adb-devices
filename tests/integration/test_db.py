@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from enum import StrEnum
 from pathlib import Path
 
@@ -131,6 +131,15 @@ async def test_lease_marks_device_leased(db: aiosqlite.Connection) -> None:
     assert await _lease_of(db, "d-1") == ("leased", "s-1")
     async with db.execute("SELECT lease_expires_at FROM devices") as cur:
         assert await cur.fetchone() == (EXPIRES.isoformat(),)
+
+
+async def test_expiry_is_stored_as_utc(db: aiosqlite.Connection) -> None:
+    # Stored text is compared lexically by expiry sweeps, so every row must be UTC.
+    await _add_device(db, "d-1")
+    plus_two = datetime(2026, 12, 4, 11, 15, tzinfo=timezone(timedelta(hours=2)))
+    await acquire_lease(db, DeviceId("d-1"), SessionId("s-1"), plus_two)
+    async with db.execute("SELECT lease_expires_at FROM devices") as cur:
+        assert await cur.fetchone() == ("2026-12-04T09:15:00+00:00",)
 
 
 async def test_naive_expiry_is_rejected_before_anything_is_written(
