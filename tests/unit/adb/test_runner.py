@@ -1,0 +1,121 @@
+from __future__ import annotations
+
+import asyncio
+import os
+import stat
+from pathlib import Path
+
+import pytest
+
+from devicefarm.adb.runner import AdbCommand, AdbOperation, SubprocessRunner
+from devicefarm.contracts.errors import AdbCommandFailed, AdbTimeout
+from devicefarm.contracts.ids import AdbSerial
+
+pytestmark = pytest.mark.integration
+
+
+def is_running(pid: int) -> bool:
+    """True unless the process is gone or an unreaped zombie (killed but not yet collected)."""
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0]
+    except FileNotFoundError:
+        return False
+    return state != "Z"
+
+
+def script(tmp_path: Path, body: str) -> Path:
+    path = tmp_path / "fake-adb"
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return path
+
+
+async def test_passes_argv_without_a_shell(tmp_path: Path) -> None:
+    runner = SubprocessRunner(script(tmp_path, 'for a in "$@"; do echo "[$a]"; done\n'))
+    out = await runner.run(
+        AdbCommand(
+            AdbOperation.SHELL,
+            ("echo", "a;b $(c) `d`"),
+            serial=AdbSerial("S1"),
+            timeout_seconds=5,
+        )
+    )
+    assert out.decode().splitlines() == ["[-s]", "[S1]", "[shell]", "[echo]", "[a;b $(c) `d`]"]
+
+
+async def test_nonzero_exit_raises_with_stderr_and_operation(tmp_path: Path) -> None:
+    runner = SubprocessRunner(script(tmp_path, "echo 'device offline' >&2\nexit 1\n"))
+    with pytest.raises(AdbCommandFailed) as err:
+        await runner.run(AdbCommand(AdbOperation.DEVICES, ("-l",), timeout_seconds=5))
+    assert "device offline" in err.value.message
+    assert err.value.details["operation"] == "devices"
+    assert err.value.details["exit_code"] == 1
+
+
+async def test_timeout_kills_the_whole_process_group(tmp_path: Path) -> None:
+    pid_file = tmp_path / "child.pid"
+    runner = SubprocessRunner(script(tmp_path, f"sleep 60 &\necho $! > {pid_file}\nwait\n"))
+    with pytest.raises(AdbTimeout) as err:
+        await runner.run(AdbCommand(AdbOperation.DEVICES, timeout_seconds=1))
+    assert err.value.details["operation"] == "devices"
+    assert not is_running(int(pid_file.read_text()))
+
+
+async def test_cancellation_kills_the_process_group(tmp_path: Path) -> None:
+    fifo = tmp_path / "child.pid"
+    os.mkfifo(fifo)
+    runner = SubprocessRunner(script(tmp_path, f"sleep 60 &\necho $! > {fifo}\nwait\n"))
+    task = asyncio.create_task(runner.run(AdbCommand(AdbOperation.DEVICES, timeout_seconds=30)))
+    child = int(await asyncio.to_thread(fifo.read_text))
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not is_running(child)
+
+
+async def test_stdout_over_the_limit_fails_and_stops_the_process(tmp_path: Path) -> None:
+    runner = SubprocessRunner(script(tmp_path, "yes\n"), max_stdout_bytes=1000)
+    with pytest.raises(AdbCommandFailed) as err:
+        await runner.run(AdbCommand(AdbOperation.DEVICES, timeout_seconds=5))
+    assert "1000" in err.value.message
+
+
+async def test_stderr_in_errors_is_truncated(tmp_path: Path) -> None:
+    runner = SubprocessRunner(
+        script(tmp_path, "head -c 100000 /dev/zero | tr '\\0' x >&2\nexit 2\n"), max_stderr_bytes=64
+    )
+    with pytest.raises(AdbCommandFailed) as err:
+        await runner.run(AdbCommand(AdbOperation.DEVICES, timeout_seconds=5))
+    assert len(err.value.message) < 400
+
+
+@pytest.mark.parametrize("serial", ["-e", "", "a b", "x;y", "a\nb"])
+async def test_rejects_serials_that_are_not_plain_identifiers(tmp_path: Path, serial: str) -> None:
+    marker = tmp_path / "ran"
+    runner = SubprocessRunner(script(tmp_path, f"touch {marker}\n"))
+    with pytest.raises(AdbCommandFailed) as err:
+        await runner.run(
+            AdbCommand(AdbOperation.SHELL, ("true",), serial=AdbSerial(serial), timeout_seconds=5)
+        )
+    assert "serial" in err.value.details
+    assert not marker.exists()
+
+
+async def test_missing_adb_binary_is_a_typed_error(tmp_path: Path) -> None:
+    runner = SubprocessRunner(tmp_path / "nope")
+    with pytest.raises(AdbCommandFailed) as err:
+        await runner.run(AdbCommand(AdbOperation.DEVICES, timeout_seconds=5))
+    assert "nope" in err.value.message
+
+
+def test_allowlist_has_no_raw_passthrough() -> None:
+    assert {op.value for op in AdbOperation} == {
+        "devices",
+        "connect",
+        "disconnect",
+        "shell",
+        "exec-out",
+        "install",
+        "uninstall",
+        "logcat",
+    }
