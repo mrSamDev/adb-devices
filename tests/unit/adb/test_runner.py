@@ -28,6 +28,15 @@ def is_running(pid: int) -> bool:
     return state != "Z"
 
 
+async def dies_soon(pid: int) -> bool:
+    """SIGKILL is delivered asynchronously, so allow the kernel a bounded moment to act."""
+    for _ in range(200):
+        if not is_running(pid):
+            return True
+        await asyncio.sleep(0.01)  # real kernel state, not the fake clock
+    return False
+
+
 def script(tmp_path: Path, body: str) -> Path:
     path = tmp_path / "fake-adb"
     path.write_text("#!/bin/sh\n" + body)
@@ -63,7 +72,7 @@ async def test_timeout_kills_the_whole_process_group(tmp_path: Path) -> None:
     with pytest.raises(AdbTimeout) as err:
         await runner.run(AdbCommand(AdbOperation.DEVICES, timeout_seconds=1))
     assert err.value.details["operation"] == "devices"
-    assert not is_running(int(pid_file.read_text()))
+    assert await dies_soon(int(pid_file.read_text()))
 
 
 async def test_cancellation_kills_the_process_group(tmp_path: Path) -> None:
@@ -75,7 +84,7 @@ async def test_cancellation_kills_the_process_group(tmp_path: Path) -> None:
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert not is_running(child)
+    assert await dies_soon(child)
 
 
 async def test_stdout_over_the_limit_fails_and_stops_the_process(tmp_path: Path) -> None:
