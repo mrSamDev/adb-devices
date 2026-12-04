@@ -17,6 +17,7 @@ from devicefarm.artifacts.store import (
 from devicefarm.contracts.errors import ArtifactNotFound
 from devicefarm.contracts.ids import ArtifactId, BuildId
 from devicefarm.contracts.models import ArtifactMeta
+from devicefarm.contracts.protocols import ArtifactStore
 from devicefarm.contracts.states import ArtifactKind
 from devicefarm.db.connection import migrate, open_database
 from devicefarm.testing.fakes import FakeClock
@@ -180,3 +181,9 @@ async def test_purged_ids_are_not_reused(store: SqliteArtifactStore, clock: Fake
     clock.advance(timedelta(days=8))
     await store.purge_expired()
     assert (await store.put(b"log", _meta())).id != gone.id
+
+
+async def test_store_satisfies_the_artifact_store_protocol(store: SqliteArtifactStore) -> None:
+    protocol_view: ArtifactStore = store
+    record = await protocol_view.put(b"x", _meta())
+    assert await protocol_view.record(record.id) == record
