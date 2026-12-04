@@ -278,3 +278,10 @@ async def test_fresh_database_stores_job_owner_and_payload(db: aiosqlite.Connect
         assert await cur.fetchall() == [("alice", '{"timeout_seconds": 60}')]
     async with db.execute("PRAGMA table_info(builds)") as cur:
         assert "owner" not in {row[1] for row in await cur.fetchall()}
+
+
+async def test_jobs_by_owner_index_exists(db: aiosqlite.Connection) -> None:
+    async with db.execute(
+        "SELECT tbl_name FROM sqlite_master WHERE type = 'index' AND name = 'jobs_by_owner'"
+    ) as cur:
+        assert await cur.fetchall() == [("jobs",)]

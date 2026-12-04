@@ -123,9 +123,10 @@ CREATE UNIQUE INDEX devices_adb_serial_unique ON devices (adb_serial);
 
 # Jobs and builds are owned by the authenticated caller; a build's owner is its job's owner,
 # so `builds` gets no column of its own. SQLite cannot add a NOT NULL column without a
-# default, so jobs that predate this migration are tagged with the placeholder `~unowned`
-# (outside any caller-name alphabet a token can produce), which no caller matches. Writers
-# must still pass `owner` explicitly. `payload_json` keeps the request parameters
+# default, so jobs that predate this migration are tagged with the placeholder `~unowned`.
+# No caller can match it only if the authenticator rejects caller names that start with `~`
+# (the reserved-prefix idea of `~lost:`); that rule lives in the authenticator, not here.
+# Writers must still pass `owner` explicitly. `payload_json` keeps the request parameters
 # (timeout_seconds, project_file, target_framework) so queued jobs survive a restart.
 V3_JOB_OWNER_AND_PAYLOAD: Final = """
 ALTER TABLE jobs ADD COLUMN owner TEXT NOT NULL DEFAULT '~unowned';
