@@ -8,11 +8,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
+from devicefarm.build.paths import validate_build_id
 from devicefarm.build.process import ProcessResult, ProcessTimeout, run_process
 from devicefarm.contracts.errors import BuildTimeout, ConfigInvalid
 from devicefarm.contracts.ids import BuildId
 
-_NAME_PATTERN: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _MEMORY_PATTERN: Final = re.compile(r"^[1-9][0-9]*[mg]$")
 _KILL_TIMEOUT_SECONDS: Final = 30
 MAX_LOG_BYTES: Final = 4 * 1024 * 1024
@@ -69,11 +69,7 @@ def docker_run_argv(docker_bin: str, spec: ContainerSpec) -> list[str]:
     Raises:
         ConfigInvalid: The build ID or a mount path would not be safe in the argv.
     """
-    if not _NAME_PATTERN.fullmatch(spec.build_id):
-        raise ConfigInvalid(
-            "build_id is not usable as a container name; use letters, digits, '_', '.', '-'",
-            {"field": "build_id", "build_id": spec.build_id},
-        )
+    validate_build_id(spec.build_id)
     if not _MEMORY_PATTERN.fullmatch(spec.limits.memory):
         raise ConfigInvalid(
             "memory limit must look like 4g or 512m",

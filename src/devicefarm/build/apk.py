@@ -87,7 +87,8 @@ async def aapt2_version(aapt2: Path) -> str:
     return first_line[0].strip()
 
 
-def _sha256_file(path: Path) -> str:
+def sha256_file_blocking(path: Path) -> str:
+    """Hex SHA-256 of `path`; for code already running in a worker thread."""
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         while block := stream.read(1024 * 1024):
@@ -97,4 +98,4 @@ def _sha256_file(path: Path) -> str:
 
 async def sha256_file(path: Path) -> str:
     """Return the hex SHA-256 of `path`, hashed off the event loop."""
-    return await asyncio.to_thread(_sha256_file, path)
+    return await asyncio.to_thread(sha256_file_blocking, path)

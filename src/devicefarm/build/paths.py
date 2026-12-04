@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
+from typing import Final
 
 from devicefarm.contracts.errors import ConfigInvalid
+from devicefarm.contracts.ids import BuildId
+
+_BUILD_ID: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 
 def resolve_within(path: Path, allowed_root: Path, what: str) -> Path:
@@ -44,4 +49,17 @@ def ensure_disjoint(worktree: Path, output_dir: Path) -> None:
         raise ConfigInvalid(
             "output_dir and worktree must not overlap; pick an output dir outside the worktree",
             {"worktree": str(worktree), "output_dir": str(output_dir)},
+        )
+
+
+def validate_build_id(build_id: BuildId) -> None:
+    """Require a build ID that is safe as a directory name and a container name.
+
+    Raises:
+        ConfigInvalid: The ID contains a path separator, whitespace or other unsafe text.
+    """
+    if not _BUILD_ID.fullmatch(build_id):
+        raise ConfigInvalid(
+            "build_id must be letters, digits, '_', '.', '-' and start with a letter or digit",
+            {"field": "build_id", "build_id": build_id[:100]},
         )
