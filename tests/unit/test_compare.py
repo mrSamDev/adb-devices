@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import struct
+import zlib
 from io import BytesIO
 from pathlib import Path
 
@@ -8,7 +10,10 @@ from PIL import Image, ImageDraw
 
 from devicefarm.contracts.models import Bounds
 from devicefarm.diagnostics.compare import (
+    MAX_SIDE_PX,
+    ImageTooLargeError,
     ImageUndecodableError,
+    InvalidComparisonError,
     MaskSpec,
     ScreenshotSizeMismatchError,
     compare_screenshots,
@@ -106,10 +111,59 @@ def test_mask_covering_everything_compares_nothing() -> None:
 
 
 def test_negative_status_bar_is_rejected() -> None:
-    with pytest.raises(ValueError, match="status_bar_px"):
+    with pytest.raises(InvalidComparisonError, match="status_bar_px"):
         MaskSpec(status_bar_px=-1)
 
 
 def test_recorded_screencap_compares_equal_to_itself() -> None:
     png = (Path(__file__).parents[1] / "fixtures" / "adb" / "screencap.png").read_bytes()
     assert compare_screenshots(png, png, MaskSpec(status_bar_px=1)).changed_pixels == 0
+
+
+def test_image_wider_than_the_limit_is_refused_before_pixels_are_loaded() -> None:
+    wide = _png(Image.new("RGB", (MAX_SIDE_PX + 1, 1)))
+    with pytest.raises(ImageTooLargeError) as err:
+        compare_screenshots(wide, wide, MaskSpec(status_bar_px=0))
+    assert err.value.details["width"] == MAX_SIDE_PX + 1
+
+
+def test_decompression_bomb_header_is_a_typed_error() -> None:
+    def chunk(tag: bytes, body: bytes) -> bytes:
+        return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body))
+
+    header = struct.pack(">IIBBBBB", 100_000, 100_000, 8, 2, 0, 0, 0)
+    bomb = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IEND", b"")
+    with pytest.raises((ImageUndecodableError, ImageTooLargeError)):
+        compare_screenshots(bomb, bomb, MaskSpec(status_bar_px=0))
+
+
+def test_non_png_format_is_refused() -> None:
+    buffer = BytesIO()
+    _screen().save(buffer, format="BMP")
+    with pytest.raises(ImageUndecodableError):
+        compare_screenshots(buffer.getvalue(), _png(_screen()), MASK)
+
+
+@pytest.mark.parametrize(
+    "region",
+    [
+        Bounds(left=50, top=10, right=40, bottom=20),
+        Bounds(left=0, top=0, right=WIDTH + 1, bottom=10),
+        Bounds(left=0, top=0, right=10, bottom=HEIGHT + 1),
+    ],
+)
+def test_invalid_mask_region_is_a_typed_error(region: Bounds) -> None:
+    mask = MaskSpec(status_bar_px=0, regions=(region,))
+    with pytest.raises(InvalidComparisonError):
+        compare_screenshots(_png(_screen()), _png(_screen()), mask)
+
+
+@pytest.mark.parametrize("tolerance", [-1, 256])
+def test_tolerance_outside_byte_range_is_rejected(tolerance: int) -> None:
+    with pytest.raises(InvalidComparisonError):
+        compare_screenshots(_png(_screen()), _png(_screen()), MASK, tolerance=tolerance)
+
+
+def test_status_bar_taller_than_the_screen_is_rejected() -> None:
+    with pytest.raises(InvalidComparisonError):
+        compare_screenshots(_png(_screen()), _png(_screen()), MaskSpec(status_bar_px=HEIGHT + 1))

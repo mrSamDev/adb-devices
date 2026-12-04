@@ -9,18 +9,34 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from io import BytesIO
-from typing import ClassVar
+from typing import ClassVar, Final
 
 from PIL import Image, ImageChops, ImageDraw, UnidentifiedImageError
 
 from devicefarm.contracts.errors import DeviceFarmError
 from devicefarm.contracts.models import Bounds
 
+# Checked from the header, before any pixel buffer is allocated.
+MAX_SIDE_PX: Final = 4096
+MAX_TOLERANCE: Final = 255
+
 
 class ScreenshotSizeMismatchError(DeviceFarmError):
     """The screenshots differ in size, so the device rotated or its display changed."""
 
     code: ClassVar[str] = "screenshot_size_mismatch"
+
+
+class ImageTooLargeError(DeviceFarmError):
+    """An image side exceeds `MAX_SIDE_PX`; screenshots from real phones are far smaller."""
+
+    code: ClassVar[str] = "image_too_large"
+
+
+class InvalidComparisonError(DeviceFarmError):
+    """The mask or tolerance is outside what the screenshots allow."""
+
+    code: ClassVar[str] = "invalid_comparison"
 
 
 class ImageUndecodableError(DeviceFarmError):
@@ -44,7 +60,10 @@ class MaskSpec:
 
     def __post_init__(self) -> None:
         if self.status_bar_px < 0:
-            raise ValueError(f"status_bar_px must not be negative, got {self.status_bar_px}")
+            raise InvalidComparisonError(
+                f"status_bar_px must not be negative, got {self.status_bar_px}",
+                {"status_bar_px": self.status_bar_px},
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,9 +83,15 @@ def compare_screenshots(
     A pixel changed when any channel differs by more than `tolerance`.
 
     Raises:
-        ImageUndecodableError: Either input is not an image.
+        ImageUndecodableError: Either input is not a PNG Pillow can decode.
+        ImageTooLargeError: A side exceeds `MAX_SIDE_PX`.
+        InvalidComparisonError: Tolerance or mask does not fit the screenshots.
         ScreenshotSizeMismatchError: The images have different dimensions.
     """
+    if not 0 <= tolerance <= MAX_TOLERANCE:
+        raise InvalidComparisonError(
+            f"tolerance must be 0-255, got {tolerance}", {"tolerance": tolerance}
+        )
     first, second = _decode(before, "before"), _decode(after, "after")
     if first.size != second.size:
         raise ScreenshotSizeMismatchError(
@@ -74,6 +99,7 @@ def compare_screenshots(
             {"before": "x".join(map(str, first.size)), "after": "x".join(map(str, second.size))},
         )
     width = first.width
+    _check_mask(mask, first.size)
     changed = _any_channel_over(ImageChops.difference(first, second), tolerance)
     visible = Image.new("L", first.size, 255)
     draw = ImageDraw.Draw(visible)
@@ -92,11 +118,41 @@ def compare_screenshots(
     )
 
 
+def _check_mask(mask: MaskSpec, size: tuple[int, int]) -> None:
+    width, height = size
+    if mask.status_bar_px > height:
+        raise InvalidComparisonError(
+            f"status_bar_px {mask.status_bar_px} exceeds the screenshot height {height}",
+            {"status_bar_px": mask.status_bar_px, "height": height},
+        )
+    for region in mask.regions:
+        if not (
+            0 <= region.left < region.right <= width and 0 <= region.top < region.bottom <= height
+        ):
+            raise InvalidComparisonError(
+                f"mask region {region.left},{region.top},{region.right},{region.bottom} is empty "
+                f"or outside the {width}x{height} screenshot",
+                {"width": width, "height": height},
+            )
+
+
 def _decode(content: bytes, which: str) -> Image.Image:
     try:
-        return Image.open(BytesIO(content)).convert("RGB")
-    except (UnidentifiedImageError, OSError) as err:
-        raise ImageUndecodableError(f"the {which} screenshot is not a decodable image") from err
+        with Image.open(BytesIO(content), formats=("PNG",)) as image:
+            if max(image.size) > MAX_SIDE_PX:
+                raise ImageTooLargeError(
+                    f"the {which} screenshot is {image.width}x{image.height}; "
+                    f"the limit is {MAX_SIDE_PX} pixels per side",
+                    {"width": image.width, "height": image.height},
+                )
+            return image.convert("RGB")
+    except (
+        UnidentifiedImageError,
+        OSError,
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+    ) as err:
+        raise ImageUndecodableError(f"the {which} screenshot is not a decodable PNG") from err
 
 
 def _any_channel_over(difference: Image.Image, tolerance: int) -> Image.Image:
