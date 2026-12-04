@@ -16,7 +16,7 @@ from devicefarm.mcp.devices import register_device_tools
 from devicefarm.mcp.errors import failure_result, tool_not_found
 from devicefarm.mcp.evidence import register_evidence_tools
 from devicefarm.mcp.services import McpServices
-from devicefarm.mcp.sessions import SessionGate
+from devicefarm.mcp.sessions import SessionGate, holding_device_locks
 from devicefarm.mcp.ui import register_ui_tools
 from devicefarm.security.auth import CALLER_NAME
 
@@ -36,10 +36,11 @@ class FarmMcpServer(MCPServer[None]):
         """Run the tool; a failure comes back as an error result, never as a protocol error."""
         if name not in {tool.name for tool in await self.list_tools()}:
             return tool_not_found()
-        try:
-            return await super().call_tool(name, arguments, context)
-        except ToolError as err:
-            return failure_result(err)
+        async with holding_device_locks():
+            try:
+                return await super().call_tool(name, arguments, context)
+            except ToolError as err:
+                return failure_result(err)
 
 
 def create_mcp_server(

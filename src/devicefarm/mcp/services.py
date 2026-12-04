@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Protocol
 
-from devicefarm.contracts.ids import AdbSerial, BuildId, SessionId
+from devicefarm.contracts.ids import AdbSerial, BuildId, DeviceId
 from devicefarm.contracts.models import PackageId
 from devicefarm.contracts.states import Framework
 
@@ -66,16 +67,44 @@ class ScreenshotUsage:
     total_bytes: int = 0
 
 
+@dataclass(slots=True)
+class PhoneRecords:
+    """What this process knows about the lease each phone is on, by adb serial.
+
+    `installed_packages` holds every package installed since the lease began; `installed` the
+    latest build, which screenshots and crash scans are tied to; `screenshot_usage` the
+    evidence stored. All three are emptied by `clear_app_state_hook` when the lease ends, and
+    all are lost on a farm restart.
+    """
+
+    installed_packages: dict[AdbSerial, set[PackageId]] = field(default_factory=dict)
+    installed: dict[AdbSerial, InstalledApp] = field(default_factory=dict)
+    screenshot_usage: dict[AdbSerial, ScreenshotUsage] = field(default_factory=dict)
+
+
+class DeviceLocks:
+    """One lock per device, held while a tool acts on it and while its lease is cleaned up.
+
+    Without it a call still running when its session ends would act on the next tenant's
+    phone: cleanup would finish and the device be re-leased under the call.
+    """
+
+    def __init__(self) -> None:
+        self._locks: dict[DeviceId, asyncio.Lock] = {}
+
+    def of(self, device_id: DeviceId) -> asyncio.Lock:
+        """Return the device's lock, creating it on first use."""
+        return self._locks.setdefault(device_id, asyncio.Lock())
+
+
 @dataclass(frozen=True, slots=True)
 class McpServices:
     """Everything the tools use.
 
     `sessions_conn` and `audit` each need a connection nothing else writes through (see
     `AuditLog`). `reset_modes` is the operator's policy for `app.reset`; an empty set
-    refuses every reset. `installed` remembers, per session, the build installed through
-    `app.install`. `installed_packages` holds every package installed on a phone since it was
-    leased, by adb serial, and is shared with `clear_app_state_hook`, which empties it on
-    release. Both live in this process only: a farm restart forgets them.
+    refuses every reset. `records` and `locks` must be the same objects the cleanup hooks
+    in `mcp.cleanup` were built with.
     """
 
     leases: LeaseService
@@ -93,6 +122,5 @@ class McpServices:
     clock: Clock
     foreground: ForegroundProbe
     reset_modes: frozenset[ResetMode]
-    installed_packages: dict[AdbSerial, set[PackageId]]
-    installed: dict[SessionId, InstalledApp] = field(default_factory=dict)
-    screenshot_usage: dict[SessionId, ScreenshotUsage] = field(default_factory=dict)
+    records: PhoneRecords
+    locks: DeviceLocks

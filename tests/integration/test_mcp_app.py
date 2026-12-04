@@ -70,7 +70,7 @@ async def test_install_puts_the_built_package_on_the_phone(mcp_farm: McpFarm) ->
     session_id = await mcp_farm.reserve("alice")
     build_id = await mcp_farm.install_build("alice", session_id)
     assert SAMPLE_PACKAGE in mcp_farm.adb.phones[PIXEL].installed_packages
-    assert mcp_farm.services.installed[session_id].build_id == build_id
+    assert mcp_farm.services.records.installed[PIXEL].build_id == build_id
 
 
 async def test_install_refuses_another_callers_build(mcp_farm: McpFarm) -> None:
@@ -140,7 +140,7 @@ async def test_release_clears_the_installed_apps_data(mcp_farm: McpFarm) -> None
     await mcp_farm.install_build("alice", session_id)
     await mcp_farm.ok("alice", "device.release", session_id=session_id)
     assert mcp_farm.adb.phones[PIXEL].cleared_packages == [SAMPLE_PACKAGE]
-    assert session_id not in mcp_farm.services.installed
+    assert PIXEL not in mcp_farm.services.records.installed
 
 
 async def test_a_failed_clear_on_release_sends_the_phone_to_maintenance(
@@ -151,7 +151,7 @@ async def test_a_failed_clear_on_release_sends_the_phone_to_maintenance(
     mcp_farm.adb.phones[PIXEL].installed_packages.clear()
     released = await mcp_farm.ok("alice", "device.release", session_id=session_id)
     assert released == {"device_status": "maintenance"}
-    assert mcp_farm.services.installed_packages[PIXEL] == {SAMPLE_PACKAGE}
+    assert mcp_farm.services.records.installed_packages[PIXEL] == {SAMPLE_PACKAGE}
 
 
 async def test_every_package_installed_in_a_session_is_cleared_on_release(
@@ -162,7 +162,7 @@ async def test_every_package_installed_in_a_session_is_cleared_on_release(
     await mcp_farm.install_build("alice", session_id, framework="android-native")
     await mcp_farm.ok("alice", "device.release", session_id=session_id)
     assert sorted(mcp_farm.adb.phones[PIXEL].cleared_packages) == [SAMPLE_PACKAGE, SECOND_PACKAGE]
-    assert mcp_farm.services.installed_packages == {}
+    assert mcp_farm.services.records.installed_packages == {}
 
 
 async def test_an_expiry_sweep_clears_app_data_too(mcp_farm: McpFarm) -> None:
@@ -202,8 +202,8 @@ async def test_uninstall_reset_forgets_the_package_when_the_policy_allows_it(
     await mcp_farm.install_build("alice", session_id)
     await mcp_farm.ok("alice", "app.reset", session_id=session_id, mode="uninstall")
     assert SAMPLE_PACKAGE not in mcp_farm.adb.phones[PIXEL].installed_packages
-    assert mcp_farm.services.installed_packages[PIXEL] == set()
-    assert session_id not in mcp_farm.services.installed
+    assert mcp_farm.services.records.installed_packages[PIXEL] == set()
+    assert PIXEL not in mcp_farm.services.records.installed
 
 
 async def test_install_audit_row_names_the_build(mcp_farm: McpFarm) -> None:

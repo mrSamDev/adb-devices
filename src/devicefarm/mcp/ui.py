@@ -67,7 +67,7 @@ def register_ui_tools(server: MCPServer[None], services: McpServices, gate: Sess
         """Capture the screen, or the one element `crop_to` selects; stored as an artifact."""
         session = await gate.open(session_id, "ui.screenshot")
         app = gate.installed(session)
-        usage = services.screenshot_usage.setdefault(session.session_id, ScreenshotUsage())
+        usage = services.records.screenshot_usage.setdefault(session.serial, ScreenshotUsage())
         if usage.count >= MAX_SCREENSHOTS_PER_SESSION:
             raise QuotaExceededError(
                 f"session {session.session_id} already stored {usage.count} screenshots; "

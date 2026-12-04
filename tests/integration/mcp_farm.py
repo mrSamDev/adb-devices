@@ -23,7 +23,6 @@ from devicefarm.automation.inspector import UiAutomatorInspector
 from devicefarm.automation.service import UiAutomation
 from devicefarm.build.store import BuildStore
 from devicefarm.contracts.ids import AdbSerial, BuildId, JobId, SessionId
-from devicefarm.contracts.models import PackageId
 from devicefarm.contracts.states import Framework
 from devicefarm.db.connection import migrate, open_database
 from devicefarm.discovery.registry import DeviceRegistry
@@ -31,7 +30,7 @@ from devicefarm.jobs.runner import JobRunner, RunnerSettings
 from devicefarm.jobs.store import JobStore
 from devicefarm.mcp.cleanup import clear_app_state_hook, restore_display_hook
 from devicefarm.mcp.server import FarmMcpServer, create_mcp_server
-from devicefarm.mcp.services import McpServices, ResetMode
+from devicefarm.mcp.services import DeviceLocks, McpServices, PhoneRecords, ResetMode
 from devicefarm.scheduling.service import LeaseService, SchedulerSettings
 from devicefarm.testing.fakes import (
     FakeAdbClient,
@@ -186,7 +185,8 @@ async def mcp_farm(farm_root: Path, clock: FakeClock) -> AsyncIterator[McpFarm]:
     job_counter = itertools.count(1)
     build_counter = itertools.count(1)
     display = DisplayGuard(fake_adb, root / "journal")
-    installed_packages: dict[AdbSerial, set[PackageId]] = {}
+    records = PhoneRecords()
+    locks = DeviceLocks()
     foreground = FakeForeground()
     jobs = JobStore(job_conn, clock)
     runner = JobRunner(
@@ -220,7 +220,10 @@ async def mcp_farm(farm_root: Path, clock: FakeClock) -> AsyncIterator[McpFarm]:
             lambda: SessionId(f"sess-{next(session_counter)}"),
             SchedulerSettings(
                 timedelta(minutes=15),
-                (restore_display_hook(display), clear_app_state_hook(fake_adb, installed_packages)),
+                (
+                    restore_display_hook(display, locks),
+                    clear_app_state_hook(fake_adb, records, locks),
+                ),
             ),
         ),
         registry=DeviceRegistry(lease_conn, clock),
@@ -237,7 +240,8 @@ async def mcp_farm(farm_root: Path, clock: FakeClock) -> AsyncIterator[McpFarm]:
         clock=clock,
         foreground=foreground,
         reset_modes=frozenset({ResetMode.CLEAR_DATA}),
-        installed_packages=installed_packages,
+        records=records,
+        locks=locks,
     )
     async with runner.running():
         yield McpFarm(services, fake_adb, artifacts, runner, clock, db_path, foreground)

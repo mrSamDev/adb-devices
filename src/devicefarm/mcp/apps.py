@@ -88,8 +88,9 @@ def register_app_tools(
                 {"build_id": build_id},
             )
         await services.adb.install(session.serial, build.apk_path)
-        services.installed_packages.setdefault(session.serial, set()).add(build.manifest.package_id)
-        services.installed[session.session_id] = InstalledApp(
+        records = services.records
+        records.installed_packages.setdefault(session.serial, set()).add(build.manifest.package_id)
+        records.installed[session.serial] = InstalledApp(
             build_id=build.id,
             commit_sha=build.commit_sha,
             package_id=build.manifest.package_id,
@@ -127,8 +128,8 @@ def register_app_tools(
             await services.adb.clear_data(session.serial, app.package_id)
         else:
             await services.adb.uninstall(session.serial, app.package_id)
-            del services.installed[session.session_id]
-            services.installed_packages[session.serial].discard(app.package_id)
+            del services.records.installed[session.serial]
+            services.records.installed_packages[session.serial].discard(app.package_id)
         return _ack(session)
 
 

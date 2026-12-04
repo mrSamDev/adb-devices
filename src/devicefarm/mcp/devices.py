@@ -81,17 +81,13 @@ def register_device_tools(
     @server.tool(name="device.release")
     async def device_release(session_id: SessionArg) -> ReleaseResponse:
         """Release a session; display settings are restored and app state cleared first."""
-        session = await gate.open(session_id, "device.release")
-        try:
-            status = await services.leases.release(session.session_id)
-        finally:
-            services.installed.pop(session.session_id, None)
-        return ReleaseResponse(device_status=status)
+        session = await gate.check(session_id, "device.release")
+        return ReleaseResponse(device_status=await services.leases.release(session.session_id))
 
     @server.tool(name="device.heartbeat")
     async def device_heartbeat(session_id: SessionArg) -> Lease:
         """Extend the session's lease; no other call does."""
-        session = await gate.open(session_id, "device.heartbeat")
+        session = await gate.check(session_id, "device.heartbeat")
         return await services.leases.heartbeat(session.session_id)
 
     @server.tool(name="device.set_display")

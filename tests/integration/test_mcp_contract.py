@@ -178,9 +178,9 @@ def _snapshot(farm: McpFarm) -> dict[str, Any]:
     return {
         "phones": copy.deepcopy(farm.adb.phones),
         "artifacts": len(farm.artifacts._records),  # the fake has no listing
-        "installed": dict(farm.services.installed),
-        "packages": copy.deepcopy(farm.services.installed_packages),
-        "usage": copy.deepcopy(farm.services.screenshot_usage),
+        "installed": dict(farm.services.records.installed),
+        "packages": copy.deepcopy(farm.services.records.installed_packages),
+        "usage": copy.deepcopy(farm.services.records.screenshot_usage),
     }
 
 

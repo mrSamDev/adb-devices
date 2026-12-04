@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 
-from devicefarm.api.sessions import SessionForbiddenError, SessionNotFoundError, owned_session
+from devicefarm.api.sessions import (
+    SessionForbiddenError,
+    SessionNotFoundError,
+    SessionRecord,
+    owned_session,
+)
 from devicefarm.contracts.errors import DeviceUnavailable, LeaseExpired
 from devicefarm.contracts.ids import AdbSerial, BuildId, DeviceId, SessionId
 from devicefarm.contracts.states import SessionState
-from devicefarm.mcp.errors import ForegroundMismatchError, NoAppInstalledError
+from devicefarm.mcp.errors import SESSION_IN_CALL, ForegroundMismatchError, NoAppInstalledError
 from devicefarm.mcp.services import InstalledApp, McpServices
 
 
@@ -21,6 +29,22 @@ class OwnedSession:
     device_id: DeviceId
     serial: AdbSerial
     created_at: datetime
+
+
+_HELD_LOCKS: ContextVar[AsyncExitStack | None] = ContextVar("held_device_locks", default=None)
+
+
+@asynccontextmanager
+async def holding_device_locks() -> AsyncIterator[None]:
+    """Scope of one tool call: device locks taken by `SessionGate.open` are released at exit."""
+    async with AsyncExitStack() as stack:
+        token = _HELD_LOCKS.set(stack)
+        session_token = SESSION_IN_CALL.set(None)
+        try:
+            yield
+        finally:
+            SESSION_IN_CALL.reset(session_token)
+            _HELD_LOCKS.reset(token)
 
 
 class SessionGate:
@@ -38,7 +62,32 @@ class SessionGate:
     async def open(
         self, session_id: SessionId, action: str, build_id: BuildId | None = None
     ) -> OwnedSession:
-        """Return the caller's live session, auditing the attempt first.
+        """Admit a call to the caller's live session and hold its device until the call ends.
+
+        The device lock is released when `holding_device_locks` exits (the server wraps every
+        tool call in it), so the cleanup hooks of a release or expiry wait for the call and a
+        call that starts after cleanup is refused. Everything is checked again under the lock.
+
+        Raises:
+            RuntimeError: Called outside `holding_device_locks`.
+            SessionNotFoundError: See `check`.
+            LeaseExpired: See `check`.
+            DeviceUnavailable: See `check`.
+        """
+        held = _HELD_LOCKS.get()
+        if held is None:
+            raise RuntimeError("SessionGate.open must run inside holding_device_locks")
+        record = await self._record(session_id, action)
+        await held.enter_async_context(self._services.locks.of(record.device_id))
+        return await self._admit(await self._record(session_id, action), action, build_id)
+
+    async def check(
+        self, session_id: SessionId, action: str, build_id: BuildId | None = None
+    ) -> OwnedSession:
+        """Return the caller's live session without holding its device, auditing the attempt.
+
+        For `device.release` and `device.heartbeat`, which must not wait for (or deadlock
+        with) the cleanup that takes the device lock.
 
         Raises:
             SessionNotFoundError: No such session, or it belongs to another caller. The two
@@ -46,14 +95,22 @@ class SessionGate:
             LeaseExpired: The session ended or its lease ran out (audited as denied).
             DeviceUnavailable: The session's device is no longer registered (audited as denied).
         """
-        services = self._services
+        return await self._admit(await self._record(session_id, action), action, build_id)
+
+    async def _record(self, session_id: SessionId, action: str) -> SessionRecord:
         try:
-            record = await owned_session(services.sessions_conn, session_id, self._caller)
+            return await owned_session(self._services.sessions_conn, session_id, self._caller)
         except (SessionNotFoundError, SessionForbiddenError):
             await self._deny(action, session_id, SessionNotFoundError.code)
             raise SessionNotFoundError(
                 f"no session {session_id}", {"session_id": session_id}
             ) from None
+
+    async def _admit(
+        self, record: SessionRecord, action: str, build_id: BuildId | None
+    ) -> OwnedSession:
+        services = self._services
+        session_id = record.id
         if record.state is not SessionState.ACTIVE or record.expires_at <= services.clock.now():
             await self._deny(action, session_id, LeaseExpired.code, record.device_id)
             raise LeaseExpired(
@@ -75,6 +132,7 @@ class SessionGate:
             device_id=record.device_id,
             build_id=build_id,
         )
+        SESSION_IN_CALL.set(session_id)
         return OwnedSession(session_id, record.device_id, device.adb_serial, record.created_at)
 
     def installed(self, session: OwnedSession) -> InstalledApp:
@@ -83,7 +141,7 @@ class SessionGate:
         Raises:
             NoAppInstalledError: `app.install` has not run in this session.
         """
-        app = self._services.installed.get(session.session_id)
+        app = self._services.records.installed.get(session.serial)
         if app is None:
             raise NoAppInstalledError(
                 f"session {session.session_id} has no installed app; call app.install first",
