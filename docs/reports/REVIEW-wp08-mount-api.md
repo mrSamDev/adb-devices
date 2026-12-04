@@ -80,14 +80,17 @@ Test quality: 67 asserts, zero fake-call assertions. Test names state the behavi
 ("dangling symlink in place of the database is refused", "corrupt database fails startup and
 leaves no thread").
 
-### Blocking
+### Correction (this review's first claim was wrong)
 
-1. **The branch is stale and would revert a merged fix.** It forks at `47b4b51`;
-   `268ffe0` (`fix(tests): stop the runner process-group tests racing script start-up`)
-   is not an ancestor. Consequently `git diff main..HEAD` shows `tests/unit/adb/test_runner.py`
-   *removing* the FIFO-publish fix and the Mac liveness probe (`is_running`) that are on
-   `main`. Merging as-is would put the racy test back. **Rebase onto `main` before merge.**
-   After rebasing, re-check that diff — the `test_runner.py` entry should disappear.
+This review first said the branch "would revert 268ffe0". It does not. That reading came from
+`git diff main..HEAD` on a branch whose base (`47b4b51`) is behind `main`; two-dot diff
+lists main's own newer commits as deletions. The branch does not touch
+`tests/unit/adb/test_runner.py` at all — `main` changed it. A real merge keeps main's
+version: `git merge-tree --write-tree main architect/mount-api` yields a tree that still
+contains the FIFO-publish fix and the `docs/reports/WP-03.md` edits. **No rebase is needed
+for correctness**; rebasing only makes the PR diff readable. Recorded so the next agent does
+not repeat the error: use three-dot (`main...branch`) or `merge-tree` when the base is
+behind.
 
 ### Non-blocking, worth fixing in the same pass
 
