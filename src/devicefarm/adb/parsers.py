@@ -19,6 +19,7 @@ _DEVICES_HEADER: Final = "List of devices attached"
 # USB serials, ip:port and mDNS names (`adb-XXXX._adb-tls-connect._tcp`).
 ADB_SERIAL: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\-]*$")
 _ECHO_CHARS: Final = 40
+_REJECTED_CHARS: Final = 80
 _PROP_LINE: Final = re.compile(r"^\[([^\]]+)\]: \[(.*)\]$")
 _SIZE: Final = re.compile(r"^(Physical|Override) size: (\d+)x(\d+)$", re.MULTILINE)
 _DENSITY: Final = re.compile(r"^(Physical|Override) density: (\d+)$", re.MULTILINE)
@@ -47,17 +48,36 @@ class DeviceIdentity:
     abi: str
 
 
-def parse_devices_l(text: str) -> list[DeviceInfo]:
-    """Parse `adb devices -l`.
+@dataclass(frozen=True, slots=True)
+class DeviceListing:
+    """Parsed `adb devices -l`.
+
+    `rejected` holds sanitized, capped text of lines that could not be parsed (unsupported
+    state, serial that is not a plain identifier, malformed transport_id), so one bad
+    entry cannot block discovery for the other phones.
+    """
+
+    devices: tuple[DeviceInfo, ...]
+    rejected: tuple[str, ...]
+
+
+def parse_devices_l(text: str) -> DeviceListing:
+    """Parse `adb devices -l`, skipping and reporting lines it cannot classify.
 
     Raises:
-        AdbParseError: The header is missing, or a line has a state other than
-            device/offline/unauthorized or a malformed `transport_id`.
+        AdbParseError: The header is missing, so the output is not a device listing at all.
     """
     lines = [line for line in text.splitlines() if line.strip() and not line.startswith("* ")]
     if not lines or lines[0].strip() != _DEVICES_HEADER:
         raise AdbParseError("adb devices -l output has no 'List of devices attached' header")
-    return [_parse_device_line(line) for line in lines[1:]]
+    devices: list[DeviceInfo] = []
+    rejected: list[str] = []
+    for line in lines[1:]:
+        try:
+            devices.append(_parse_device_line(line))
+        except AdbParseError:
+            rejected.append(sanitize_text(line.strip(), _REJECTED_CHARS))
+    return DeviceListing(tuple(devices), tuple(rejected))
 
 
 def _parse_device_line(line: str) -> DeviceInfo:

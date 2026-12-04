@@ -511,3 +511,13 @@ async def test_the_same_phone_on_usb_and_wireless_is_quarantined(
     [device] = await registry.list_devices()
     assert device.adb_serial == PIXEL
     assert device.status is DeviceStatus.MAINTENANCE
+
+
+async def test_one_malformed_listing_line_does_not_block_the_other_phones(
+    adb: ScriptedAdb, discovery: DiscoveryService
+) -> None:
+    adb.listing = listing(f"{PIXEL} device", "bad;serial device", f"{GALAXY} device")
+
+    report = await discovery.reconcile()
+
+    assert {d.hardware_serial for d in report.devices} == {"SYNTHPIXEL0001", "SYNTHGALAXY0001"}

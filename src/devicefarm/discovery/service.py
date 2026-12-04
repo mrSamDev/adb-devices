@@ -87,7 +87,10 @@ class DiscoveryService:
             AdbParseError: The listing is malformed or has an unsupported state.
         """
         await self._reconnect_offline()
-        listed = parse_devices_l(await self._adb.devices_l())
+        listing = parse_devices_l(await self._adb.devices_l())
+        for entry in listing.rejected:
+            _log.warning("adb_listing_entry_rejected", entry=entry)
+        listed = listing.devices
         serials = frozenset(info.serial for info in listed)
         devices: list[Device] = []
         unidentified: list[DeviceInfo] = []

@@ -23,7 +23,7 @@ def fixture(model: str, name: str) -> str:
 
 
 def test_devices_l_distinguishes_unauthorized_and_offline() -> None:
-    devices = parse_devices_l((ADB_FIXTURES / "devices_l.txt").read_text())
+    devices = parse_devices_l((ADB_FIXTURES / "devices_l.txt").read_text()).devices
     assert [(d.serial, d.state) for d in devices] == [
         ("SYNTHPIXEL0001", AdbConnectionState.DEVICE),
         ("192.168.50.21:37145", AdbConnectionState.DEVICE),
@@ -40,11 +40,11 @@ def test_devices_l_ignores_daemon_banner_and_blank_lines() -> None:
         "* daemon not running; starting now at tcp:5037\n* daemon started successfully\n"
         "List of devices attached\n\nABC123 device transport_id:1\n\n"
     )
-    assert [d.serial for d in parse_devices_l(text)] == ["ABC123"]
+    assert [d.serial for d in parse_devices_l(text).devices] == ["ABC123"]
 
 
 def test_devices_l_empty_list() -> None:
-    assert parse_devices_l("List of devices attached\n\n") == []
+    assert parse_devices_l("List of devices attached\n\n").devices == ()
 
 
 @pytest.mark.parametrize(
@@ -56,10 +56,10 @@ def test_devices_l_empty_list() -> None:
         "ABC123 device transport_id:abc",
     ],
 )
-def test_devices_l_rejects_lines_it_cannot_classify(line: str) -> None:
-    with pytest.raises(AdbParseError) as err:
-        parse_devices_l(f"List of devices attached\n{line}\n")
-    assert "ABC123" in err.value.message
+def test_devices_l_reports_lines_it_cannot_classify(line: str) -> None:
+    listing = parse_devices_l(f"List of devices attached\n{line}\n")
+    assert listing.devices == ()
+    assert listing.rejected == (line,)
 
 
 def test_devices_l_requires_header() -> None:
@@ -191,12 +191,26 @@ def test_sanitize_text_strips_controls_and_caps() -> None:
 
 @pytest.mark.parametrize("serial", ["a;b", "-x", "a$b", "~lost:X"])
 def test_devices_l_rejects_serials_that_are_not_plain_identifiers(serial: str) -> None:
-    with pytest.raises(AdbParseError):
-        parse_devices_l(f"List of devices attached\n{serial} device transport_id:1\n")
+    listing = parse_devices_l(f"List of devices attached\n{serial} device transport_id:1\n")
+    assert listing.devices == ()
+    assert len(listing.rejected) == 1
+
+
+def test_one_bad_line_does_not_hide_the_valid_phones() -> None:
+    text = (
+        "List of devices attached\n"
+        "GOOD1 device transport_id:1\n"
+        "ev\x1b[31mil;rm device transport_id:2\n" + "X" * 300 + "$(id) device\n"
+        "GOOD2 unauthorized transport_id:3\n"
+    )
+    listing = parse_devices_l(text)
+    assert [d.serial for d in listing.devices] == ["GOOD1", "GOOD2"]
+    assert len(listing.rejected) == 2
+    assert all("\x1b" not in r and len(r) <= 80 for r in listing.rejected)
 
 
 def test_devices_l_accepts_a_serial_that_starts_with_lost() -> None:
-    [info] = parse_devices_l("List of devices attached\nlost:ABC device\n")
+    [info] = parse_devices_l("List of devices attached\nlost:ABC device\n").devices
     assert info.serial == "lost:ABC"
 
 
@@ -204,10 +218,9 @@ def test_devices_l_accepts_a_serial_that_starts_with_lost() -> None:
     "line",
     ["ABC bad\x1b[31mstate", "ABC device transport_id:\x1b[31m"],
 )
-def test_parse_errors_do_not_echo_control_characters(line: str) -> None:
-    with pytest.raises(AdbParseError) as err:
-        parse_devices_l(f"List of devices attached\n{line}\n")
-    assert "\x1b" not in err.value.message
+def test_rejected_lines_do_not_carry_control_characters(line: str) -> None:
+    [entry] = parse_devices_l(f"List of devices attached\n{line}\n").rejected
+    assert "\x1b" not in entry
 
 
 def test_parse_errors_cap_echoed_phone_text() -> None:
