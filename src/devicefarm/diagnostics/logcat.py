@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -9,7 +10,7 @@ from typing import Final
 
 from devicefarm.contracts.ids import AdbSerial
 from devicefarm.contracts.protocols import AdbClient
-from devicefarm.diagnostics.redaction import redact
+from devicefarm.diagnostics.redaction import redact_lines
 
 # threadtime format: "MM-DD HH:MM:SS.mmm PID TID L TAG: message"
 _TAG: Final = re.compile(r"^\d\d-\d\d \d\d:\d\d:\d\d\.\d+\s+\d+\s+\d+\s+[VDIWEFA]\s+(.+?)\s*:")
@@ -36,7 +37,7 @@ def window_logcat(text: str, tags: set[str] | None, max_bytes: int) -> LogcatWin
         lines = [line for line in lines if _tag_of(line) in tags]
     kept: list[str] = []
     used = 0
-    for line in reversed(redact("\n".join(lines)).splitlines()):
+    for line in reversed(redact_lines(lines)):
         used += len(line.encode()) + 1
         if used > max_bytes:
             break
@@ -53,5 +54,9 @@ def _tag_of(line: str) -> str | None:
 async def capture_logcat(
     adb: AdbClient, serial: AdbSerial, since: datetime | None, tags: set[str] | None, max_bytes: int
 ) -> LogcatWindow:
-    """Read logcat from the device and return the bounded, redacted window."""
-    return window_logcat(await adb.logcat(serial, since), tags, max_bytes)
+    """Read logcat and return the bounded, redacted window.
+
+    Redaction runs in a thread so a large dump cannot stall the event loop.
+    """
+    text = await adb.logcat(serial, since)
+    return await asyncio.to_thread(window_logcat, text, tags, max_bytes)

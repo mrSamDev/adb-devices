@@ -62,3 +62,22 @@ async def test_capture_reads_from_the_device(fake_adb: FakeAdbClient) -> None:
     )
     assert "FATAL EXCEPTION" in window.text
     assert "ActivityManager" not in window.text
+
+
+def test_truncated_is_false_when_redaction_would_have_merged_lines() -> None:
+    text = "12-04 10:15:01.000  1  1 I A: password=\n12-04 10:15:02.000  1  1 I A: next\n"
+    window = window_logcat(text, tags=None, max_bytes=10_000)
+    assert len(window.text.splitlines()) == 2
+    assert not window.truncated
+
+
+def test_private_key_block_spanning_lines_is_removed() -> None:
+    begin = "-----BEGIN " + "PRIVATE KEY-----"
+    end = "-----END " + "PRIVATE KEY-----"
+    text = "\n".join(
+        f"12-04 10:15:0{i}.000  1  1 I A: {body}"
+        for i, body in enumerate([begin, "SYNTHbody", end, "after"])
+    )
+    window = window_logcat(text, tags=None, max_bytes=10_000)
+    assert "SYNTHbody" not in window.text
+    assert window.text.splitlines()[-1].endswith("after")

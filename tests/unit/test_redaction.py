@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,24 @@ SECRETS = [
     "202 555 0143",
     "555-0178",
     "202-555-0199",
+    "SYNTHaaaa2",
+    "SYNTHjson01",
+    "SYNTHsessiontok1",
+    "SYNTHauthtok2",
+    "U1lOVEg6c3ludGg=",
+    "SYNTHcookie1",
+    "SYNTHcookie2",
+    "SYNTHcustomkey3",
+    "SYNTHauth4",
+    "SYNTHsig5",
+    "SYNTHcode6",
+    "SYNTHkey7",
+    "SYNTHurlpass8",
+    "SYNTH two words",
+    "synth.user",
+    "synth2.user",
+    "07700 900123",
+    "5551234567",
 ]
 
 
@@ -32,6 +51,8 @@ def test_non_secret_text_is_preserved() -> None:
     assert "pid 4120 at 10:15:01.800" in out
     assert "user=demo" in out
     assert "lang=en" in out
+    assert "page=2" in out
+    assert "next=ok" in out
     assert REDACTED in out
 
 
@@ -50,3 +71,58 @@ def test_jwt_is_removed() -> None:
     jwt = ".".join(["eyJ" + "SYNTHhdr0123", "eyJ" + "SYNTHpayload0123", "SYNTHsig0123"])
     assert jwt not in redact(f"I Auth: jwt {jwt} end")
     assert redact(f"jwt {jwt} end") == f"jwt {REDACTED} end"
+
+
+def _runtime_secrets() -> list[str]:
+    # Assembled at run time so no scanner-recognisable literal sits in the repo.
+    return [
+        "AI" + "za" + "SyB" * 12,
+        "sk_" + "live_" + "SYNTH0123456789abcdef",
+        "xo" + "xb-" + "0123456789-SYNTHabcdef",
+    ]
+
+
+@pytest.mark.parametrize("secret", _runtime_secrets())
+def test_vendor_key_is_removed(secret: str) -> None:
+    assert secret not in redact(f"D Net: using {secret} now")
+
+
+def test_pem_private_key_block_is_removed_across_lines() -> None:
+    begin = "-----BEGIN " + "PRIVATE KEY-----"
+    end = "-----END " + "PRIVATE KEY-----"
+    out = redact(f"before\n{begin}\nSYNTHkeybody\n{end}\nafter")
+    assert "SYNTHkeybody" not in out
+    assert out.splitlines()[0] == "before"
+    assert out.splitlines()[-1] == "after"
+
+
+def test_redaction_never_merges_lines() -> None:
+    text = "password=\nSYNTHnextline\nBearer\ntok"
+    assert redact(text).count("\n") == text.count("\n")
+
+
+def test_overlong_line_is_capped() -> None:
+    out = redact("x" * 100_000)
+    assert len(out) < 10_000
+
+
+@pytest.mark.parametrize(
+    "hostile",
+    [
+        "a." * 500_000,
+        "a-" * 500_000,
+        "a@" * 500_000,
+        "+1 " * 300_000,
+        "(" * 1_000_000,
+        "0" * 1_000_000,
+        "password=" * 100_000,
+        "x-" * 500_000 + "token",
+        "https://" * 100_000,
+        ("-----BEGIN " + "PRIVATE KEY-----\n") * 50_000,
+        "a.\n" * 300_000,
+    ],
+)
+def test_hostile_megabyte_inputs_redact_quickly(hostile: str) -> None:
+    started = time.monotonic()
+    redact(hostile)
+    assert time.monotonic() - started < 5.0
