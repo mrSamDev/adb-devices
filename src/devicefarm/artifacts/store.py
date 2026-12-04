@@ -17,6 +17,7 @@ import re
 import sqlite3
 import stat
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import ClassVar, Final
@@ -38,6 +39,8 @@ type IdSource = Callable[[], str]
 _ID_PATTERN: Final = re.compile(r"^art-[0-9a-f]{8,64}$")
 _FILE_MODE: Final = 0o600
 _ROOT_MODE: Final = 0o700
+# Largest artifact `put` accepts; a built APK is the biggest expected evidence.
+MAX_ARTIFACT_BYTES: Final = 512 * 1024 * 1024
 
 
 class ArtifactRejectedError(DeviceFarmError):
@@ -50,6 +53,18 @@ class ArtifactIntegrityError(DeviceFarmError):
     """Stored content is missing, escaped the root, or no longer matches its record."""
 
     code: ClassVar[str] = "artifact_integrity"
+
+
+@dataclass(frozen=True, slots=True)
+class PurgeReport:
+    """Outcome of a retention pass.
+
+    `skipped` lists names the pass refused to touch: row IDs that are not valid artifact
+    IDs, and artifact-named entries that are not regular files or cannot be removed.
+    """
+
+    removed: list[ArtifactId]
+    skipped: list[str]
 
 
 def _enclosing_worktree(path: Path) -> Path | None:
@@ -70,6 +85,10 @@ class SqliteArtifactStore:
         clock: Source of `created_at` and of retention decisions.
         retention: How long each kind is kept.
         new_id: Source of artifact IDs (`art-` plus 8-64 hex characters).
+
+    Accepted risk: between `_open_root` re-checking the root and the descriptor being
+    opened, a process with write access to a parent directory could swap the root. The
+    root and its parents are expected to be writable only by the farm's user.
     """
 
     def __init__(
@@ -83,6 +102,7 @@ class SqliteArtifactStore:
         resolved = root.resolve()
         _require_outside_worktree(resolved)
         resolved.mkdir(mode=_ROOT_MODE, parents=True, exist_ok=True)
+        _require_private(resolved, resolved.stat().st_mode)
         self._conn = conn
         self._root = resolved
         self._clock = clock
@@ -97,6 +117,11 @@ class SqliteArtifactStore:
             ArtifactRejectedError: `meta` names a build or session that is not registered,
                 the ID source repeated an ID, or the root is no longer safe.
         """
+        if len(content) > MAX_ARTIFACT_BYTES:
+            raise ArtifactRejectedError(
+                f"artifact of {len(content)} bytes exceeds the {MAX_ARTIFACT_BYTES} byte limit",
+                {"size_bytes": len(content)},
+            )
         async with self._lock:
             created_at = self._clock.now()
             artifact_id = self._checked_id(self._new_id())
@@ -129,6 +154,7 @@ class SqliteArtifactStore:
             ArtifactRejectedError: The root is no longer safe.
         """
         record = await self.record(artifact_id)
+        _require_valid_name(artifact_id)
         async with self._conn.execute(
             "SELECT path FROM artifacts WHERE id = ?", (artifact_id,)
         ) as cur:
@@ -175,28 +201,31 @@ class SqliteArtifactStore:
             created_at=datetime.fromisoformat(created),
         )
 
-    async def purge_expired(self) -> list[ArtifactId]:
-        """Delete artifacts older than their kind's retention; return the removed IDs.
+    async def purge_expired(self) -> PurgeReport:
+        """Delete artifacts older than their kind's retention.
 
-        Also removes files in the root that look like artifacts but have no row (left by a
-        crash between write and commit). Other files are never touched.
+        Also removes regular files in the root that are named like artifacts but have no
+        row (left by a crash between write and commit). Other files are never touched, and
+        a row whose ID is not a valid artifact ID is left alone and reported.
         """
         async with self._lock:
             now = self._clock.now()
             async with self._conn.execute("SELECT id, kind, created_at FROM artifacts") as cur:
                 rows = await cur.fetchall()
+            invalid = [row[0] for row in rows if not _ID_PATTERN.fullmatch(row[0])]
+            valid = [row for row in rows if _ID_PATTERN.fullmatch(row[0])]
             expired = [
                 ArtifactId(artifact_id)
-                for artifact_id, kind, created in rows
+                for artifact_id, kind, created in valid
                 if (keep := self._retention.get(ArtifactKind(kind))) is not None
                 and datetime.fromisoformat(created) + keep <= now
             ]
             for artifact_id in expired:
                 await self._conn.execute("DELETE FROM artifacts WHERE id = ?", (artifact_id,))
             await self._conn.commit()
-            known = {row[0] for row in rows} - set(expired)
-            await asyncio.to_thread(self._remove_files, set(expired), known)
-            return expired
+            kept = {row[0] for row in rows} - set(expired)
+            skipped = await asyncio.to_thread(self._remove_files, set(expired), kept)
+            return PurgeReport(expired, invalid + skipped)
 
     def _checked_id(self, artifact_id: str) -> ArtifactId:
         if not _ID_PATTERN.fullmatch(artifact_id):
@@ -249,12 +278,18 @@ class SqliteArtifactStore:
             )
         _require_outside_worktree(self._root)
         try:
-            return os.open(self._root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            dir_fd = os.open(self._root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         except OSError as err:
             raise ArtifactRejectedError(
                 f"artifact root {self._root} cannot be opened: {err.strerror}",
                 {"root": str(self._root)},
             ) from err
+        try:
+            _require_private(self._root, os.fstat(dir_fd).st_mode)
+        except BaseException:
+            os.close(dir_fd)
+            raise
+        return dir_fd
 
     def _write_new(self, name: str, content: bytes) -> None:
         dir_fd = self._open_root()
@@ -287,6 +322,7 @@ class SqliteArtifactStore:
             os.close(dir_fd)
 
     def _read(self, name: str, size: int) -> bytes:
+        _require_valid_name(name)
         dir_fd = self._open_root()
         try:
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
@@ -315,6 +351,7 @@ class SqliteArtifactStore:
         return content
 
     def _unlink(self, name: str) -> None:
+        _require_valid_name(name)
         dir_fd = self._open_root()
         try:
             with contextlib.suppress(FileNotFoundError):
@@ -322,20 +359,50 @@ class SqliteArtifactStore:
         finally:
             os.close(dir_fd)
 
-    def _remove_files(self, expired: set[ArtifactId], known: set[str]) -> None:
+    def _remove_files(self, expired: set[ArtifactId], kept: set[str]) -> list[str]:
+        """Unlink expired and row-less artifact files; return names that were skipped."""
         dir_fd = self._open_root()
+        skipped: list[str] = []
         try:
             orphans = {
                 name
                 for name in os.listdir(dir_fd)  # noqa: PTH208  # pathlib cannot list a dir_fd
-                if _ID_PATTERN.fullmatch(name) and name not in known
+                if _ID_PATTERN.fullmatch(name) and name not in kept
             }
-            for name in orphans | expired:
-                with contextlib.suppress(FileNotFoundError):
+            for name in sorted(orphans | expired):
+                try:
+                    status = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                    if not stat.S_ISREG(status.st_mode):
+                        skipped.append(name)
+                        continue
                     os.unlink(name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    skipped.append(name)
             os.fsync(dir_fd)
         finally:
             os.close(dir_fd)
+        return skipped
+
+
+def _require_valid_name(name: str) -> None:
+    """Refuse any name that is not an artifact ID before it can reach a path."""
+    if not _ID_PATTERN.fullmatch(name):
+        raise ArtifactIntegrityError(
+            f"stored artifact ID {name!r} is not a valid artifact ID; the database row is "
+            "corrupt or was tampered with",
+            {"artifact_id": name},
+        )
+
+
+def _require_private(root: Path, mode: int) -> None:
+    if mode & 0o077:
+        raise ArtifactRejectedError(
+            f"artifact root {root} has mode {stat.S_IMODE(mode):04o}; it must not be "
+            "accessible to group or others (chmod 700)",
+            {"root": str(root)},
+        )
 
 
 def _require_outside_worktree(root: Path) -> None:

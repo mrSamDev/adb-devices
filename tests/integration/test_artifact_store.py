@@ -14,6 +14,7 @@ import aiosqlite
 import pytest
 
 from devicefarm.artifacts.store import (
+    MAX_ARTIFACT_BYTES,
     ArtifactIntegrityError,
     ArtifactRejectedError,
     SqliteArtifactStore,
@@ -176,9 +177,9 @@ async def test_purge_removes_only_expired_kinds(
     old_log = await store.put(b"log", _meta(ArtifactKind.LOGCAT))
     screenshot = await store.put(b"png", _meta(ArtifactKind.SCREENSHOT))
     clock.advance(timedelta(days=7) - timedelta(seconds=1))
-    assert await store.purge_expired() == []
+    assert (await store.purge_expired()).removed == []
     clock.advance(timedelta(seconds=1))
-    assert await store.purge_expired() == [old_log.id]
+    assert (await store.purge_expired()).removed == [old_log.id]
     with pytest.raises(ArtifactNotFound):
         await store.record(old_log.id)
     assert not (root / old_log.id).exists()
@@ -305,3 +306,79 @@ async def test_purge_removes_files_without_a_row_but_keeps_other_files(
     await asyncio.to_thread((root / "notes.txt").write_bytes, b"mine")
     await store.purge_expired()
     assert await asyncio.to_thread(_names, root) == sorted(["notes.txt", kept.id])
+
+
+async def _insert_row(db: aiosqlite.Connection, artifact_id: str, created: datetime) -> None:
+    await db.execute(
+        "INSERT INTO artifacts (id, kind, media_type, path, sha256, size_bytes, build_id,"
+        " commit_sha, created_at) VALUES (?, 'logcat', 'text/plain', ?, ?, 1, 'b-1', ?, ?)",
+        (artifact_id, artifact_id, "0" * 64, SHA, created.isoformat()),
+    )
+    await db.commit()
+
+
+async def test_poisoned_row_id_never_reaches_the_filesystem_on_purge(
+    store: SqliteArtifactStore, db: aiosqlite.Connection, root: Path, clock: FakeClock
+) -> None:
+    victim = root.parent / "victim"
+    await asyncio.to_thread(victim.write_bytes, b"keep me")
+    await _insert_row(db, "../victim", clock.now())
+    clock.advance(timedelta(days=30))
+    report = await store.purge_expired()
+    assert report.removed == []
+    assert "../victim" in report.skipped
+    assert await asyncio.to_thread(victim.read_bytes) == b"keep me"
+
+
+async def test_poisoned_row_id_is_refused_on_get(
+    store: SqliteArtifactStore, db: aiosqlite.Connection, root: Path, clock: FakeClock
+) -> None:
+    await asyncio.to_thread((root.parent / "victim").write_bytes, b"x")
+    await _insert_row(db, "../victim", clock.now())
+    with pytest.raises(ArtifactIntegrityError):
+        await store.get(ArtifactId("../victim"))
+
+
+async def test_directory_named_like_an_artifact_does_not_break_retention(
+    store: SqliteArtifactStore, root: Path, clock: FakeClock
+) -> None:
+    await asyncio.to_thread((root / "art-deadbeef").mkdir)
+    old = await store.put(b"log", _meta())
+    clock.advance(timedelta(days=8))
+    report = await store.purge_expired()
+    assert report.removed == [old.id]
+    assert report.skipped == ["art-deadbeef"]
+    assert await asyncio.to_thread((root / "art-deadbeef").is_dir)
+    assert (await store.purge_expired()).removed == []
+
+
+async def test_group_accessible_existing_root_is_refused(
+    db: aiosqlite.Connection, root: Path, clock: FakeClock
+) -> None:
+    await asyncio.to_thread(root.mkdir, mode=0o755)
+    await asyncio.to_thread(root.chmod, 0o755)
+    with pytest.raises(ArtifactRejectedError) as err:
+        SqliteArtifactStore(db, root, clock, {}, _ids())
+    assert "0755" in err.value.message
+
+
+async def test_root_made_group_accessible_later_is_refused(
+    store: SqliteArtifactStore, root: Path
+) -> None:
+    await asyncio.to_thread(root.chmod, 0o770)
+    with pytest.raises(ArtifactRejectedError):
+        await store.put(b"x", _meta())
+
+
+async def test_oversized_content_is_refused_before_anything_is_written(
+    store: SqliteArtifactStore, db: aiosqlite.Connection, root: Path
+) -> None:
+    class Big(bytes):
+        def __len__(self) -> int:
+            return MAX_ARTIFACT_BYTES + 1
+
+    with pytest.raises(ArtifactRejectedError) as err:
+        await store.put(Big(b"x"), _meta())
+    assert err.value.details["size_bytes"] == MAX_ARTIFACT_BYTES + 1
+    assert await _rows(db) == []
+    assert await asyncio.to_thread(_names, root) == []
