@@ -6,8 +6,8 @@ __pycache__/
 .pytest_cache/
 .hypothesis/
 .coverage
-htmlcov/
-dist/
+/htmlcov/
+/dist/
 /build/
 *.egg-info/
 
@@ -20,7 +20,7 @@ secrets/
 adbkey*
 
 # artifacts live outside worktrees, but guard anyway
-artifacts/
+/artifacts/
 *.apk
 *.aab
 .claude/settings.local.json
