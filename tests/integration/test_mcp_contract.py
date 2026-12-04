@@ -188,9 +188,6 @@ def _snapshot(farm: McpFarm) -> dict[str, Any]:
 async def test_a_foreign_session_changes_nothing_anywhere(mcp_farm: McpFarm, tool: str) -> None:
     session_id = await mcp_farm.reserve("alice")
     await mcp_farm.install_build("alice", session_id)
-    mcp_farm.adb.phones[SERIALS["pixel_7"]].display = mcp_farm.adb.phones[
-        SERIALS["pixel_7"]
-    ].display
     before = _snapshot(mcp_farm)
     devices_before = await mcp_farm.services.registry.list_devices()
     await mcp_farm.failed("bob", tool, session_id=session_id, **SESSION_CALLS[tool])
