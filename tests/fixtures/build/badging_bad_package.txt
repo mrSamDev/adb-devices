@@ -1,0 +1,1 @@
+package: name='x; rm -rf /' versionCode='1' versionName='1'

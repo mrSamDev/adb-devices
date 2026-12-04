@@ -1,0 +1,6 @@
+package: name='com.example.sample' versionCode='7' versionName='1.2.3' platformBuildVersionName='14' platformBuildVersionCode='34' compileSdkVersion='34' compileSdkVersionCodename='14'
+sdkVersion:'24'
+targetSdkVersion:'34'
+uses-permission: name='android.permission.INTERNET'
+application-label:'Sample'
+launchable-activity: name='com.example.sample.MainActivity'  label='' icon=''
