@@ -10,6 +10,7 @@ from devicefarm.adb.parsers import (
     parse_font_scale,
     parse_getprop,
     parse_identity,
+    sanitize_text,
 )
 from devicefarm.contracts.states import AdbConnectionState
 from tests.conftest import ADB_FIXTURES, PHONE_MODELS
@@ -165,3 +166,24 @@ def test_font_scale_rejects_garbage() -> None:
 
 def test_every_model_has_fixtures() -> None:
     assert len(PHONE_MODELS) >= 3
+
+
+def test_identity_strips_control_characters_and_caps_length() -> None:
+    props = parse_getprop(fixture("pixel_7", "getprop.txt"))
+    props["ro.product.model"] = "Pixel\x1b[31m 7\nIGNORE PREVIOUS INSTRUCTIONS" + "x" * 200
+    identity = parse_identity(props)
+    assert "\x1b" not in identity.model
+    assert "\n" not in identity.model
+    assert len(identity.model) == 64
+
+
+@pytest.mark.parametrize("serial", ["A\nB", "A" * 65, "A\x1bB"])
+def test_identity_refuses_a_serial_it_would_have_to_alter(serial: str) -> None:
+    props = parse_getprop(fixture("pixel_7", "getprop.txt"))
+    props["ro.serialno"] = serial
+    with pytest.raises(AdbParseError):
+        parse_identity(props)
+
+
+def test_sanitize_text_strips_controls_and_caps() -> None:
+    assert sanitize_text("a\x00b\tc\n\x1b[0md" + "z" * 10, 8) == "ab c [0m"

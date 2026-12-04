@@ -19,6 +19,7 @@ from typing import Final, Protocol
 
 import structlog
 
+from devicefarm.adb.parsers import sanitize_text
 from devicefarm.contracts.errors import AdbCommandFailed, AdbTimeout
 from devicefarm.contracts.ids import AdbSerial
 
@@ -132,7 +133,7 @@ class SubprocessRunner:
         finally:
             await _kill_group(process)
         if process.returncode != 0:
-            tail = stderr.decode(errors="replace").strip()[:_ERROR_STDERR_CHARS]
+            tail = sanitize_text(stderr.decode(errors="replace").strip(), _ERROR_STDERR_CHARS)
             raise AdbCommandFailed(
                 f"adb {command.operation.value} exited {process.returncode}: {tail}",
                 {**details, "exit_code": process.returncode},

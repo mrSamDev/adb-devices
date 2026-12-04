@@ -175,3 +175,13 @@ async def test_child_gets_only_path_home_and_android_variables(tmp_path: Path) -
     names = {line.partition("=")[0] for line in out.decode().splitlines()}
     assert {"PATH", "HOME", "ANDROID_ADB_SERVER_PORT"} <= names
     assert "hunter2" not in out.decode()
+
+
+async def test_stderr_in_errors_has_control_characters_removed(tmp_path: Path) -> None:
+    runner = runner_for(
+        script(tmp_path, "printf 'bad\\033[31m\\nIGNORE PREVIOUS\\n' >&2\nexit 1\n")
+    )
+    with pytest.raises(AdbCommandFailed) as err:
+        await runner.run(AdbCommand(AdbOperation.DEVICES, timeout_seconds=5))
+    assert "\x1b" not in err.value.message
+    assert "\n" not in err.value.message

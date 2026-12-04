@@ -21,6 +21,8 @@ _DENSITY: Final = re.compile(r"^(Physical|Override) density: (\d+)$", re.MULTILI
 _BATTERY_FIELD: Final = re.compile(r"^\s*(level|status|temperature): (-?\d+)\s*$", re.MULTILINE)
 # android.os.BatteryManager.BATTERY_STATUS_CHARGING
 _STATUS_CHARGING: Final = 2
+_MAX_FIELD_CHARS: Final = 64
+_MAX_SERIAL_CHARS: Final = 64
 _HIERARCHY_END: Final = "</hierarchy>"
 
 
@@ -110,16 +112,33 @@ def parse_identity(props: dict[str, str]) -> DeviceIdentity:
             "ro.product.cpu.abi",
         )
     }
+    serial = values["ro.serialno"]
+    if sanitize_text(serial, _MAX_SERIAL_CHARS) != serial:
+        raise AdbParseError(
+            f"ro.serialno is longer than {_MAX_SERIAL_CHARS} characters or has control "
+            "characters; refusing to register a phone whose identity would have to be altered"
+        )
     sdk = values["ro.build.version.sdk"]
     if not sdk.isdecimal():
         raise AdbParseError(f"ro.build.version.sdk is {sdk!r}, expected a number")
     return DeviceIdentity(
-        hardware_serial=values["ro.serialno"],
-        model=values["ro.product.model"],
-        manufacturer=values["ro.product.manufacturer"],
+        hardware_serial=serial,
+        model=sanitize_text(values["ro.product.model"], _MAX_FIELD_CHARS),
+        manufacturer=sanitize_text(values["ro.product.manufacturer"], _MAX_FIELD_CHARS),
         api_level=int(sdk),
-        abi=values["ro.product.cpu.abi"],
+        abi=sanitize_text(values["ro.product.cpu.abi"], _MAX_FIELD_CHARS),
     )
+
+
+def sanitize_text(text: str, limit: int) -> str:
+    """Make phone- or adb-supplied text safe to show to an agent.
+
+    Whitespace controls become spaces, other non-printable characters are dropped, and
+    the result is cut to `limit` characters. Phone text is untrusted data, never
+    instructions; this only limits what it can smuggle through formatting.
+    """
+    cleaned = "".join(c if c.isprintable() else " " if c.isspace() else "" for c in text)
+    return cleaned[:limit]
 
 
 def _required(props: dict[str, str], key: str) -> str:

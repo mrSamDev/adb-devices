@@ -21,6 +21,7 @@ from devicefarm.adb.parsers import (
     parse_battery,
     parse_display_settings,
     parse_font_scale,
+    sanitize_text,
 )
 from devicefarm.adb.runner import AdbCommand, AdbOperation, CommandRunner
 from devicefarm.contracts.errors import AdbCommandFailed
@@ -94,7 +95,7 @@ class SubprocessAdbClient:
         out = await self._host(AdbOperation.CONNECT, target)
         if "connected to" not in out:
             raise AdbCommandFailed(
-                f"could not connect to {target}: got {out.strip()[:200]!r}; "
+                f"could not connect to {target}: got {sanitize_text(out, 200)!r}; "
                 "check the phone is paired and wireless debugging is on",
                 {"operation": "connect", "address": target},
             )
