@@ -22,8 +22,13 @@ async def open_database(path: Path) -> aiosqlite.Connection:
     pattern of the discovery loop plus API handlers.
     """
     conn = await aiosqlite.connect(path, timeout=BUSY_TIMEOUT_SECONDS)
-    await conn.execute("PRAGMA journal_mode = WAL")
-    await conn.execute("PRAGMA foreign_keys = ON")
+    try:
+        await conn.execute("PRAGMA journal_mode = WAL")
+        await conn.execute("PRAGMA foreign_keys = ON")
+    except BaseException:
+        # A corrupt file fails here; the worker thread is non-daemon and would hang exit.
+        await conn.close()
+        raise
     return conn
 
 
