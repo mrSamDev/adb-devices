@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Final
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
@@ -20,9 +20,9 @@ SessionArg = Annotated[SessionId, Field(min_length=1, max_length=128)]
 ArtifactArg = Annotated[ArtifactId, Field(min_length=1, max_length=128)]
 DeviceArg = Annotated[DeviceId, Field(min_length=1, max_length=128)]
 BuildArg = Annotated[BuildId, Field(min_length=1, max_length=128)]
-MAX_LABEL_CHARS = 100
-MAX_LOG_BYTES = 65_536
-MAX_LOG_TAGS = 20
+MAX_LABEL_CHARS: Final = 100
+MAX_LOG_BYTES: Final = 65_536
+MAX_LOG_TAGS: Final = 20
 LabelArg = Annotated[str, Field(min_length=1, max_length=MAX_LABEL_CHARS, pattern=r"^[ -~]+$")]
 
 

@@ -7,6 +7,7 @@ from io import BytesIO
 import pytest
 from PIL import Image
 
+from devicefarm.contracts.errors import AdbCommandFailed, AdbTimeout
 from devicefarm.mcp import ui
 from tests.conftest import SERIALS
 from tests.integration.mcp_farm import SHA, McpFarm, image_blocks, screen_png
@@ -321,3 +322,35 @@ async def test_screenshot_bytes_are_limited_per_session(
     assert not (await mcp_farm.call("alice", "ui.screenshot", session_id=session_id)).is_error
     error = await mcp_farm.failed("alice", "ui.screenshot", session_id=session_id)
     assert error["code"] == "artifact_quota_exceeded"
+
+
+async def test_adb_failure_messages_name_neither_serials_nor_host_paths(
+    mcp_farm: McpFarm, caplog: pytest.LogCaptureFixture
+) -> None:
+    session_id = await _session_with_app(mcp_farm)
+
+    async def failing(*_: object) -> None:
+        raise AdbCommandFailed(
+            f"install of /srv/apk_root/b-1/app.apk failed on {PIXEL}: adb at /opt/adb exit 1",
+            {"serial": PIXEL, "apk": "/srv/apk_root/b-1/app.apk"},
+        )
+
+    async def timing_out(*_: object) -> None:
+        raise AdbTimeout(
+            f"adb on {PIXEL} timed out; stderr: device {PIXEL} busy", {"serial": PIXEL}
+        )
+
+    mcp_farm.adb.press_back = failing  # type: ignore[method-assign]
+    mcp_farm.adb.tap = timing_out  # type: ignore[method-assign]
+    with caplog.at_level("WARNING", logger="devicefarm.mcp.errors"):
+        failed = await mcp_farm.failed("alice", "ui.press_back", session_id=session_id)
+        timed_out = await mcp_farm.failed(
+            "alice", "ui.tap", session_id=session_id, target={"x": 1, "y": 1}
+        )
+    assert (failed["code"], timed_out["code"]) == ("adb_command_failed", "adb_timeout")
+    for error in (failed, timed_out):
+        assert PIXEL not in str(error)
+        assert "/srv" not in str(error)
+        assert "/opt" not in str(error)
+    logged = [r for r in caplog.records if r.name == "devicefarm.mcp.errors"]
+    assert [r.session_id for r in logged] == [session_id, session_id]  # type: ignore[attr-defined]

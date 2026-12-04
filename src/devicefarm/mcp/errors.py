@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from contextvars import ContextVar
 from typing import ClassVar, Final
 
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
@@ -11,11 +12,27 @@ from pydantic import ValidationError
 
 from devicefarm.api.errors import ErrorBody, ErrorResponse
 from devicefarm.contracts.errors import DeviceFarmError, ErrorDetail
+from devicefarm.diagnostics.redaction import redact
 
 logger = logging.getLogger(__name__)
 
 # Adb serials and APK paths identify hardware and the host layout; agents get session IDs only.
 _HIDDEN_DETAIL_KEYS: Final = frozenset({"serial", "adb_serial", "apk"})
+
+# These errors quote adb paths, adb stderr (which can name serials) or the display journal
+# directory, so the agent gets a fixed sentence per code and the full text goes to the log.
+_FIXED_MESSAGES: Final = {
+    "adb_command_failed": "the phone rejected or could not run the operation; "
+    "check the session's phone is attached, then retry",
+    "adb_timeout": "the phone did not answer in time; retry, or release the session if it persists",
+    "adb_parse_error": "the phone returned output the farm cannot read; release the session",
+    "display_restore_failed": "the phone's display settings could not be restored",
+    "config_invalid": "the farm's configuration rejected the request",
+    "device_farm_error": "the farm failed to handle this call; see the farm log",
+}
+
+# Session of the tool call being served, for log lines written when it fails.
+SESSION_IN_CALL: ContextVar[str | None] = ContextVar("session_in_call", default=None)
 
 
 class InvalidToolArguments(DeviceFarmError):  # noqa: N818  # named for the outcome, like contracts.errors
@@ -85,6 +102,21 @@ def error_result(
     return CallToolResult(content=[TextContent(text=body.model_dump_json())], is_error=True)
 
 
+def _message_for(error: DeviceFarmError) -> str:
+    fixed = _FIXED_MESSAGES.get(error.code)
+    if fixed is None:
+        return error.message
+    logger.warning(
+        "tool failed; the caller got a fixed message",
+        extra={
+            "code": error.code,
+            "session_id": SESSION_IN_CALL.get(),
+            "error_message": redact(error.message),
+        },
+    )
+    return fixed
+
+
 def tool_not_found() -> CallToolResult:
     """Answer a call to a tool this server does not have."""
     return error_result("tool_not_found", "no such tool; list the server's tools and retry")
@@ -101,7 +133,7 @@ def failure_result(error: ToolError) -> CallToolResult:
     if isinstance(error, UnexpectedToolError):
         if isinstance(cause, DeviceFarmError):
             details = {k: v for k, v in cause.details.items() if k not in _HIDDEN_DETAIL_KEYS}
-            return error_result(cause.code, cause.message, details)
+            return error_result(cause.code, _message_for(cause), details)
         if isinstance(cause, ValidationError):
             logger.error(
                 "tool raised a validation error internally",
