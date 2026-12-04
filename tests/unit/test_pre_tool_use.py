@@ -14,6 +14,12 @@ import pre_tool_use as hook  # noqa: E402
 pytestmark = pytest.mark.unit
 
 
+@pytest.fixture(autouse=True)
+def _on_a_wp_branch(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Results must not depend on the branch the suite runs from.
+    monkeypatch.setattr(hook.wp_guard, "active_wp", lambda: "04")
+
+
 @pytest.mark.parametrize(
     "command",
     [
@@ -98,21 +104,29 @@ def _run_main(monkeypatch: pytest.MonkeyPatch, stdin: str) -> tuple[int, str]:
 
 
 @pytest.mark.parametrize(
-    "stdin",
+    ("stdin", "cause"),
     [
-        "not json",
-        "[]",
-        json.dumps({"tool_name": "Bash", "tool_input": 5}),
-        json.dumps({"tool_name": "Bash", "tool_input": {"command": 7}}),
-        json.dumps({"tool_name": "Write", "tool_input": {}}),
-        json.dumps({"tool_name": "Edit", "tool_input": {"file_path": "x.py", "edits": [1]}}),
+        ("not json", "JSONDecodeError"),
+        ("[]", "must be a JSON object"),
+        (json.dumps({"tool_name": "Bash", "tool_input": 5}), "tool_input must be"),
+        (json.dumps({"tool_name": "Bash", "tool_input": {"command": 7}}), "command must be"),
+        (json.dumps({"tool_name": "Write", "tool_input": {}}), "no file_path"),
+        (
+            # A path every WP may edit, so ownership passes and the malformed edits are hit.
+            json.dumps(
+                {"tool_name": "Edit", "tool_input": {"file_path": "tests/x.py", "edits": [1]}}
+            ),
+            "edits must be a list of objects",
+        ),
     ],
 )
-def test_malformed_input_fails_closed(monkeypatch: pytest.MonkeyPatch, stdin: str) -> None:
+def test_malformed_input_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, stdin: str, cause: str
+) -> None:
     code, err = _run_main(monkeypatch, stdin)
     assert code == 2
-    assert "BLOCKED" in err
-    assert "failing closed" in err
+    assert err.startswith("BLOCKED: hook error, failing closed: ")
+    assert cause in err
 
 
 def test_allowed_event_exits_zero(monkeypatch: pytest.MonkeyPatch) -> None:

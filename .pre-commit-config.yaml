@@ -74,7 +74,10 @@ repos:
         entry: python3 tools/wp_guard.py
         stages: [pre-commit]
         language: system
-        pass_filenames: true
+        # wp_guard finds the branch's changed files itself (vs main, plus staged,
+        # unstaged and untracked), so --all-files does not judge untouched files.
+        pass_filenames: false
+        always_run: true
 
       - id: forbidden-patterns
         name: Device-farm forbidden patterns

@@ -136,9 +136,33 @@ def check(path: str | Path, wp: str | None = None) -> str | None:  # noqa: PLR09
     )
 
 
+BASE_REFS = ("main", "origin/main")
+
+
+def changed_files() -> list[str]:
+    """Files this branch changes: committed since main, staged, unstaged, untracked.
+
+    `pre-commit run --all-files` must stay passable on a WP branch, so files the
+    branch never touched are not judged against its ownership.
+    """
+    base = next(
+        (ref for ref in BASE_REFS if _git_lines("rev-parse", "--verify", "--quiet", ref)), None
+    )
+    if base is None:
+        raise SystemExit("[wp-guard] neither main nor origin/main exists; fetch main and retry")
+    names = [
+        *_git_lines("diff", "--name-only", f"{base}...HEAD"),
+        *_git_lines("diff", "--name-only", "--cached"),
+        *_git_lines("diff", "--name-only"),
+        *_git_lines("ls-files", "--others", "--exclude-standard"),
+    ]
+    return list(dict.fromkeys(names))
+
+
 def main(argv: list[str]) -> int:
-    """CLI used by pre-commit: pass staged file paths."""
-    failures = [(f, r) for f in argv if (r := check(f))]
+    """Check `argv` (CI passes the PR diff), or with no arguments this branch's changes."""
+    files = argv or changed_files()
+    failures = [(f, r) for f in files if (r := check(f))]
     for f, reason in failures:
         print(f"[wp-guard] {f}: {reason}", file=sys.stderr)
     return 1 if failures else 0
