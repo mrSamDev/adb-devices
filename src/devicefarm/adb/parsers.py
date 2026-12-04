@@ -15,6 +15,10 @@ from devicefarm.contracts.models import BatteryStatus, DeviceInfo, DisplaySettin
 from devicefarm.contracts.states import AdbConnectionState
 
 _DEVICES_HEADER: Final = "List of devices attached"
+# A leading letter or digit keeps a serial from being read as an adb flag; the rest covers
+# USB serials, ip:port and mDNS names (`adb-XXXX._adb-tls-connect._tcp`).
+ADB_SERIAL: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\-]*$")
+_ECHO_CHARS: Final = 40
 _PROP_LINE: Final = re.compile(r"^\[([^\]]+)\]: \[(.*)\]$")
 _SIZE: Final = re.compile(r"^(Physical|Override) size: (\d+)x(\d+)$", re.MULTILINE)
 _DENSITY: Final = re.compile(r"^(Physical|Override) density: (\d+)$", re.MULTILINE)
@@ -58,19 +62,27 @@ def parse_devices_l(text: str) -> list[DeviceInfo]:
 
 def _parse_device_line(line: str) -> DeviceInfo:
     serial, _, rest = line.strip().partition(" ")
+    if not ADB_SERIAL.fullmatch(serial):
+        raise AdbParseError(
+            f"adb listed a device whose serial {sanitize_text(serial, _ECHO_CHARS)!r} is not a "
+            "plain identifier; unplug it, since one such device blocks discovery for all"
+        )
     state_text, _, attributes = rest.strip().partition(" ")
     try:
         state = AdbConnectionState(state_text)
     except ValueError as err:
+        shown = sanitize_text(state_text, _ECHO_CHARS)
         raise AdbParseError(
-            f"device {serial} has unsupported adb state {state_text!r}; "
+            f"device {serial} has unsupported adb state {shown!r}; "
             "fix its USB permissions or authorization, then retry",
             {"serial": serial},
         ) from err
     fields = dict(token.split(":", 1) for token in attributes.split() if ":" in token)
     transport = fields.get("transport_id")
     if transport is not None and not transport.isdecimal():
-        raise AdbParseError(f"device {serial} has malformed transport_id {transport!r}")
+        raise AdbParseError(
+            f"device {serial} has malformed transport_id {sanitize_text(transport, _ECHO_CHARS)!r}"
+        )
     return DeviceInfo(
         serial=AdbSerial(serial),
         state=state,
@@ -120,7 +132,9 @@ def parse_identity(props: dict[str, str]) -> DeviceIdentity:
         )
     sdk = values["ro.build.version.sdk"]
     if not sdk.isdecimal():
-        raise AdbParseError(f"ro.build.version.sdk is {sdk!r}, expected a number")
+        raise AdbParseError(
+            f"ro.build.version.sdk is {sanitize_text(sdk, _ECHO_CHARS)!r}, expected a number"
+        )
     return DeviceIdentity(
         hardware_serial=serial,
         model=sanitize_text(values["ro.product.model"], _MAX_FIELD_CHARS),
@@ -186,7 +200,9 @@ def parse_font_scale(text: str) -> float:
     try:
         return float(value)
     except ValueError as err:
-        raise AdbParseError(f"font_scale is {value!r}, expected a number or 'null'") from err
+        raise AdbParseError(
+            f"font_scale is {sanitize_text(value, _ECHO_CHARS)!r}, expected a number or 'null'"
+        ) from err
 
 
 def extract_ui_xml(text: str) -> str:

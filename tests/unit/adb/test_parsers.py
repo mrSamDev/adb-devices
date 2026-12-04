@@ -187,3 +187,35 @@ def test_identity_refuses_a_serial_it_would_have_to_alter(serial: str) -> None:
 
 def test_sanitize_text_strips_controls_and_caps() -> None:
     assert sanitize_text("a\x00b\tc\n\x1b[0md" + "z" * 10, 8) == "ab c [0m"
+
+
+@pytest.mark.parametrize("serial", ["a;b", "-x", "a$b", "~lost:X"])
+def test_devices_l_rejects_serials_that_are_not_plain_identifiers(serial: str) -> None:
+    with pytest.raises(AdbParseError):
+        parse_devices_l(f"List of devices attached\n{serial} device transport_id:1\n")
+
+
+def test_devices_l_accepts_a_serial_that_starts_with_lost() -> None:
+    [info] = parse_devices_l("List of devices attached\nlost:ABC device\n")
+    assert info.serial == "lost:ABC"
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["ABC bad\x1b[31mstate", "ABC device transport_id:\x1b[31m"],
+)
+def test_parse_errors_do_not_echo_control_characters(line: str) -> None:
+    with pytest.raises(AdbParseError) as err:
+        parse_devices_l(f"List of devices attached\n{line}\n")
+    assert "\x1b" not in err.value.message
+
+
+def test_parse_errors_cap_echoed_phone_text() -> None:
+    props = parse_getprop(fixture("pixel_7", "getprop.txt"))
+    props["ro.build.version.sdk"] = "9" * 500 + "x"
+    with pytest.raises(AdbParseError) as err:
+        parse_identity(props)
+    assert len(err.value.message) < 200
+    with pytest.raises(AdbParseError) as err:
+        parse_font_scale("x" * 500)
+    assert len(err.value.message) < 200
