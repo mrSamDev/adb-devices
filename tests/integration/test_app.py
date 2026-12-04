@@ -92,6 +92,19 @@ async def test_every_path_needs_a_token_including_health(
     assert health.json()["error"]["code"] == "unauthorized"
 
 
+@pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"])
+async def test_documentation_routes_need_a_token(
+    path: str, tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
+) -> None:
+    app, _ = build_app(config(tmp_path), clock, fake_adb)
+    async with serving(app) as client:
+        got = await client.get(path)
+        head = await client.head(path)
+    for response in (got, head):
+        assert response.status_code == 401
+        assert response.headers["www-authenticate"] == "Bearer"
+
+
 async def test_authenticated_request_reaches_a_route(
     tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
 ) -> None:

@@ -87,7 +87,11 @@ def create_app(
             app.router.routes.append(Mount("/", app=create_api(services)))
             yield
 
-    return FastAPI(title="devicefarm", lifespan=lifespan)
+    # The API app mounted in the lifespan serves its own docs behind the token; docs routes
+    # on this outer app would be reachable without one.
+    return FastAPI(
+        title="devicefarm", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
+    )
 
 
 async def _build_services(
