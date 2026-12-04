@@ -92,6 +92,11 @@ class DeviceRegistry:
             and (existing.adb_serial in listed or existing.lease is not None)
         ):
             return await self._quarantine(existing, adb_serial)
+        holder = await self._find_by_adb_serial(adb_serial)
+        other_holder = holder is not None and holder.hardware_serial != identity.hardware_serial
+        if holder is not None and other_holder and holder.lease is not None:
+            # A leased record must keep its address; the newcomer is not registered.
+            return await self._quarantine(holder, adb_serial)
         # A phone that comes back keeps its lease (status leased); maintenance is an operator
         # decision, so only an operator clears it.
         now = self._now()

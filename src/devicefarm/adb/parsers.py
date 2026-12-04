@@ -17,7 +17,7 @@ from devicefarm.contracts.states import AdbConnectionState
 _DEVICES_HEADER: Final = "List of devices attached"
 # A leading letter or digit keeps a serial from being read as an adb flag; the rest covers
 # USB serials, ip:port and mDNS names (`adb-XXXX._adb-tls-connect._tcp`).
-ADB_SERIAL: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\-]*$")
+ADB_SERIAL: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\-]{0,127}$")
 _ECHO_CHARS: Final = 40
 _REJECTED_CHARS: Final = 80
 _PROP_LINE: Final = re.compile(r"^\[([^\]]+)\]: \[(.*)\]$")
@@ -61,13 +61,22 @@ class DeviceListing:
     rejected: tuple[str, ...]
 
 
+def _lines(text: str) -> list[str]:
+    """Split on newline only.
+
+    `splitlines` also breaks on VT, FF, FS, NEL and U+2028, which would let a phone-supplied
+    value forge a second entry.
+    """
+    return [line.removesuffix("\r") for line in text.split("\n")]
+
+
 def parse_devices_l(text: str) -> DeviceListing:
     """Parse `adb devices -l`, skipping and reporting lines it cannot classify.
 
     Raises:
         AdbParseError: The header is missing, so the output is not a device listing at all.
     """
-    lines = [line for line in text.splitlines() if line.strip() and not line.startswith("* ")]
+    lines = [line for line in _lines(text) if line.strip() and not line.startswith("* ")]
     if not lines or lines[0].strip() != _DEVICES_HEADER:
         raise AdbParseError("adb devices -l output has no 'List of devices attached' header")
     devices: list[DeviceInfo] = []
@@ -121,7 +130,7 @@ def parse_getprop(text: str) -> dict[str, str]:
     absent keys surface in `parse_identity`.
     """
     props: dict[str, str] = {}
-    for line in text.splitlines():
+    for line in _lines(text):
         match = _PROP_LINE.match(line)
         if match is not None:
             props[match[1]] = match[2]

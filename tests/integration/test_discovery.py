@@ -521,3 +521,41 @@ async def test_one_malformed_listing_line_does_not_block_the_other_phones(
     report = await discovery.reconcile()
 
     assert {d.hardware_serial for d in report.devices} == {"SYNTHPIXEL0001", "SYNTHGALAXY0001"}
+
+
+async def test_a_leased_address_holder_is_quarantined_not_displaced(
+    adb: ScriptedAdb,
+    discovery: DiscoveryService,
+    registry: DeviceRegistry,
+    db: aiosqlite.Connection,
+    clock: FakeClock,
+) -> None:
+    adb.listing = listing(f"{GALAXY} device")
+    await discovery.reconcile()
+    await acquire_lease(
+        db, DeviceId("SYNTHGALAXY0001"), SessionId("s-7"), clock.now() + timedelta(minutes=15)
+    )
+    adb.phones[GALAXY] = load_phone("redmi_note_12")
+
+    await discovery.reconcile()
+
+    [device] = await registry.list_devices()
+    assert device.hardware_serial == "SYNTHGALAXY0001"
+    assert device.adb_serial == GALAXY
+    assert device.status is DeviceStatus.MAINTENANCE
+    assert device.lease is not None
+    assert device.lease.lease_id == "s-7"
+
+
+async def test_rejected_entries_are_in_the_report_and_logging_is_bounded(
+    adb: ScriptedAdb, discovery: DiscoveryService, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bad = [f"bad;{n} device" for n in range(25)]
+    adb.listing = listing(f"{PIXEL} device", *bad)
+
+    report = await discovery.reconcile()
+
+    assert len(report.rejected) == 25
+    out = capsys.readouterr().out
+    assert out.count("adb_listing_entry_rejected") == 10
+    assert "15" in out

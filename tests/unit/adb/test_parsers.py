@@ -232,3 +232,30 @@ def test_parse_errors_cap_echoed_phone_text() -> None:
     with pytest.raises(AdbParseError) as err:
         parse_font_scale("x" * 500)
     assert len(err.value.message) < 200
+
+
+@pytest.mark.parametrize(
+    "separator",
+    [chr(code) for code in (0x0B, 0x0C, 0x1C, 0x1D, 0x1E, 0x85, 0x2028, 0x2029, 0x0D)],
+)
+def test_unicode_and_control_line_breaks_cannot_forge_a_second_device(separator: str) -> None:
+    listing = parse_devices_l(f"List of devices attached\nABC123{separator}EVIL device\n")
+    assert [d.serial for d in listing.devices] == []
+    assert len(listing.rejected) == 1
+
+
+def test_crlf_listing_is_parsed() -> None:
+    listing = parse_devices_l("List of devices attached\r\nABC123 device transport_id:1\r\n")
+    assert [d.serial for d in listing.devices] == ["ABC123"]
+
+
+def test_getprop_line_breaks_cannot_forge_a_property() -> None:
+    props = parse_getprop("[ro.product.model]: [x\x0b[ro.serialno]: [FORGED]]\n")
+    assert "ro.serialno" not in props
+
+
+def test_overlong_serial_is_rejected() -> None:
+    listing = parse_devices_l(f"List of devices attached\n{'A' * 5000} device\n")
+    assert listing.devices == ()
+    assert len(listing.rejected) == 1
+    assert len(listing.rejected[0]) <= 80

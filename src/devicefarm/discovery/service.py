@@ -29,6 +29,8 @@ _log = structlog.get_logger()
 # Below this a phone can die mid-session; above the temperature it throttles and flakes.
 LOW_BATTERY_PERCENT: Final = 15
 HOT_CELSIUS: Final = 45.0
+# Keeps a device that floods the listing from flooding the log.
+MAX_LOGGED_REJECTED: Final = 10
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,10 +39,12 @@ class ReconcileReport:
 
     `unidentified` lists phones adb sees but whose hardware serial could not be read
     (unauthorized, offline, or a failed getprop) and that have no registry record yet.
+    `rejected` is the sanitized text of listing lines that could not be parsed.
     """
 
     devices: tuple[Device, ...]
     unidentified: tuple[DeviceInfo, ...]
+    rejected: tuple[str, ...]
 
 
 def _shown(serial: str) -> str:
@@ -88,8 +92,13 @@ class DiscoveryService:
         """
         await self._reconnect_offline()
         listing = parse_devices_l(await self._adb.devices_l())
-        for entry in listing.rejected:
+        for entry in listing.rejected[:MAX_LOGGED_REJECTED]:
             _log.warning("adb_listing_entry_rejected", entry=entry)
+        if len(listing.rejected) > MAX_LOGGED_REJECTED:
+            _log.warning(
+                "adb_listing_entries_rejected_unlogged",
+                count=len(listing.rejected) - MAX_LOGGED_REJECTED,
+            )
         listed = listing.devices
         serials = frozenset(info.serial for info in listed)
         devices: list[Device] = []
@@ -101,7 +110,7 @@ class DiscoveryService:
             else:
                 devices.append(device)
         await self._registry.mark_absent(set(serials))
-        return ReconcileReport(tuple(devices), tuple(unidentified))
+        return ReconcileReport(tuple(devices), tuple(unidentified), listing.rejected)
 
     async def run(self, stop: asyncio.Event, interval_seconds: float) -> None:
         """Reconcile every `interval_seconds` until `stop` is set.
