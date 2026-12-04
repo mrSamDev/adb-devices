@@ -11,7 +11,7 @@ import pytest
 
 from devicefarm.artifacts.store import (
     ArtifactIntegrityError,
-    ArtifactRejected,
+    ArtifactRejectedError,
     SqliteArtifactStore,
 )
 from devicefarm.contracts.errors import ArtifactNotFound
@@ -96,7 +96,7 @@ async def test_concurrent_puts_get_distinct_ids(store: SqliteArtifactStore) -> N
 async def test_unknown_build_is_rejected_and_leaves_no_file(
     store: SqliteArtifactStore, root: Path
 ) -> None:
-    with pytest.raises(ArtifactRejected) as err:
+    with pytest.raises(ArtifactRejectedError) as err:
         await store.put(b"x", _meta(build=BuildId("b-missing")))
     assert err.value.details["build_id"] == "b-missing"
     assert _files(root) == []
@@ -144,7 +144,7 @@ async def test_root_inside_a_git_worktree_is_rejected(
     worktree = tmp_path / "wt"
     (worktree / "sub").mkdir(parents=True)
     (worktree / ".git").write_text("gitdir: /elsewhere\n")
-    with pytest.raises(ArtifactRejected) as err:
+    with pytest.raises(ArtifactRejectedError) as err:
         SqliteArtifactStore(db, worktree / "sub" / "art", clock, {})
     assert "worktree" in err.value.message
 
@@ -157,7 +157,7 @@ async def test_root_reached_through_symlink_into_a_worktree_is_rejected(
     (worktree / ".git").mkdir()
     link = tmp_path / "link"
     link.symlink_to(worktree)
-    with pytest.raises(ArtifactRejected):
+    with pytest.raises(ArtifactRejectedError):
         SqliteArtifactStore(db, link, clock, {})
 
 
