@@ -68,19 +68,33 @@ def error_response(
     return JSONResponse(body.model_dump(mode="json"), status_code=status, headers=headers)
 
 
+def _loggable(text: str) -> str:
+    """Redact `text` and keep it on one log line so it cannot forge a second record."""
+    return redact(text).replace("\r", "\\r").replace("\n", "\\n")
+
+
+def _cause_types(err: BaseException) -> list[str]:
+    """Exception class names along the `__cause__` chain; their messages are never logged."""
+    names: list[str] = []
+    current: BaseException | None = err
+    while current is not None:
+        names.append(type(current).__name__)
+        current = current.__cause__
+    return names
+
+
 async def _farm_error(_: Request, raised: Exception) -> JSONResponse:
     err = cast(DeviceFarmError, raised)  # registered for this type only
     status = STATUS_BY_CODE.get(err.code)
     if status is None:
-        # A farm-side fault: its message and details can hold host paths.
+        # A farm-side fault: its message and details can hold host paths. No traceback is
+        # logged: it would print the raw message of this error and of every `__cause__`.
         logger.error(
-            "unmapped farm error",
-            extra={
-                "code": err.code,
-                "error_message": redact(err.message),
-                "error_details": {key: redact(str(value)) for key, value in err.details.items()},
-            },
-            exc_info=err,
+            "unmapped farm error code=%s message=%s details=%s causes=%s",
+            err.code,
+            _loggable(err.message),
+            {key: _loggable(str(value)) for key, value in err.details.items()},
+            _cause_types(err),
         )
         return error_response(500, err.code, "the farm failed to handle this request")
     return error_response(status, err.code, err.message, err.details)
@@ -105,7 +119,9 @@ async def _http_error(_: Request, raised: Exception) -> JSONResponse:
 
 
 async def _unexpected(_: Request, err: Exception) -> JSONResponse:
-    logger.error("unhandled error in request", exc_info=err)
+    logger.error(
+        "unhandled error in request message=%s causes=%s", _loggable(str(err)), _cause_types(err)
+    )
     return error_response(500, "internal_error", "the farm failed to handle this request")
 
 

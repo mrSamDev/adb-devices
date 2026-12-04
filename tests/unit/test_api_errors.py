@@ -44,17 +44,73 @@ async def test_server_side_fault_does_not_leak_message_or_details() -> None:
     assert response.json()["error"]["code"] == ArtifactRejectedError.code
 
 
-async def test_server_side_fault_is_logged_with_message_and_traceback(
+BEARER = "Bearer abcdef0123456789abcdef0123456789"
+CHAINED_PATH = "/Users/operator/.secret-home/token.txt"
+
+
+def hostile_app() -> FastAPI:
+    app = failing_app()
+
+    @app.get("/hostile")
+    async def hostile() -> None:
+        try:
+            raise OSError(f"cannot read {CHAINED_PATH}")
+        except OSError as cause:
+            raise ArtifactRejectedError(
+                f"rejected password=hunter2hunter2 {BEARER}\nERROR forged line\rCR forged",
+                {"note": "password=detailsecret99\nERROR forged detail"},
+            ) from cause
+
+    @app.get("/unexpected")
+    async def unexpected() -> None:
+        try:
+            raise OSError(f"cannot read {CHAINED_PATH}")
+        except OSError as cause:
+            raise RuntimeError("password=hunter2hunter2\nERROR forged line") from cause
+
+    return app
+
+
+@pytest.mark.parametrize("path", ["/hostile", "/unexpected"])
+async def test_rendered_log_has_no_secret_host_path_or_forged_line(
+    path: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    transport = httpx.ASGITransport(app=hostile_app(), raise_app_exceptions=False)
+    with caplog.at_level(logging.ERROR):
+        async with httpx.AsyncClient(transport=transport, base_url="http://farm") as client:
+            await client.get(path)
+    text = caplog.text
+    assert text
+    for leaked in ("hunter2hunter2", "detailsecret99", BEARER[7:], CHAINED_PATH, "Operator"):
+        assert leaked not in text
+    assert not [line for line in text.splitlines() if line.startswith(("ERROR forged", "CR forged"))]
+    assert "\\nERROR forged" in text
+
+
+async def test_server_side_fault_is_logged_with_code_and_cause_types(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     with caplog.at_level(logging.ERROR, logger="devicefarm.api.errors"):
-        response = await get("/server-fault")
+        await get("/server-fault")
     (record,) = caplog.records
-    assert record.exc_info is not None
-    assert record.exc_info[0] is ArtifactRejectedError
-    assert ROOT in record.error_message  # type: ignore[attr-defined]  # LogRecord extra field
-    assert record.error_details == {"root": ROOT}  # type: ignore[attr-defined]  # LogRecord extra field
-    assert ROOT not in response.text
+    assert record.exc_info is None
+    assert ArtifactRejectedError.code in caplog.text
+    assert ROOT in caplog.text
+
+
+async def test_logged_error_details_are_redacted(caplog: pytest.LogCaptureFixture) -> None:
+    app = failing_app()
+
+    @app.get("/detail-secret")
+    async def detail_secret() -> None:
+        raise ArtifactRejectedError("rejected", {"cmd": "login password=hunter2hunter2"})
+
+    transport = httpx.ASGITransport(app=app)
+    with caplog.at_level(logging.ERROR, logger="devicefarm.api.errors"):
+        async with httpx.AsyncClient(transport=transport, base_url="http://farm") as client:
+            await client.get("/detail-secret")
+    assert "hunter2hunter2" not in caplog.text
+    assert "cmd" in caplog.text
 
 
 async def test_logged_message_is_redacted(caplog: pytest.LogCaptureFixture) -> None:
@@ -68,7 +124,7 @@ async def test_logged_message_is_redacted(caplog: pytest.LogCaptureFixture) -> N
     with caplog.at_level(logging.ERROR, logger="devicefarm.api.errors"):
         async with httpx.AsyncClient(transport=transport, base_url="http://farm") as client:
             await client.get("/secret")
-    assert "hunter2hunter2" not in caplog.records[0].error_message  # type: ignore[attr-defined]  # extra field
+    assert "hunter2hunter2" not in caplog.text
 
 
 async def test_caller_side_fault_keeps_its_message_and_details() -> None:
