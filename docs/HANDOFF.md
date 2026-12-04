@@ -19,7 +19,7 @@ No worktree or branch exists for it any more (the old `wp/09-rest-api` branch wa
   5. `BearerAuthenticator` validates caller names (`^[a-z0-9][a-z0-9_.-]{0,63}$`, reject a leading `~`) and has a test that `~unowned` is rejected. The migration comment depends on this rule.
   6. Test fixtures that insert into `jobs` supply `owner`.
 - Then: reviewer plus security reviewer on the delta, then merge.
-- Open contract request: mount `create_api` in WP01 `app.py` (four separate SQLite connections, authenticator from operator tokens, unique ID factories, `JobRunner.running()` in the lifespan). Nothing serves the API until this is done; needs your sign-off.
+- Approved and done on `architect/mount-api` (not merged): `app.py` mounts `create_api` and owns the lifespan; see `docs/reports/WP-01.md`, section "Mount the API". Nothing serves the MCP server or `DisplayGuard` yet.
 - Until the ownership round lands, any authenticated caller can read or cancel any job, build, log or artifact.
 
 ### WP02 native sample app — never compiled, never reviewed

@@ -1,18 +1,192 @@
 from __future__ import annotations
 
+import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import aiosqlite
 import httpx
 import pytest
+from fastapi import FastAPI
+from pydantic import SecretStr, ValidationError
 
-from devicefarm.app import create_app
+from devicefarm.app import ServerConfig, create_app
+from devicefarm.build.store import BuildStore
+from devicefarm.contracts.errors import ConfigInvalid
+from devicefarm.contracts.ids import BuildId, JobId
+from devicefarm.contracts.states import Framework
+from devicefarm.db.connection import migrate, open_database
+from devicefarm.jobs.runner import (
+    BuildJobRequest,
+    JobRunner,
+    RunnerAlreadyRunningError,
+    RunnerSettings,
+)
+from devicefarm.jobs.store import JobStore
+from devicefarm.testing.fakes import FakeAdbClient, FakeBuildProvider, FakeClock
+from tests.integration.api_farm import ALICE, BOB, SHA
 
 pytestmark = pytest.mark.integration
 
+TOKENS = {"alice": SecretStr(ALICE), "bob": SecretStr(BOB)}
+BUILD_BODY = {
+    "framework": "prebuilt",
+    "commit_sha": SHA,
+    "worktree": "/srv/work/app",
+    "timeout_seconds": 60,
+}
 
-async def test_health_reports_ok() -> None:
-    transport = httpx.ASGITransport(app=create_app())
-    async with httpx.AsyncClient(transport=transport, base_url="http://farm") as client:
-        response = await client.get("/health")
-        missing = await client.get("/nope")
-    assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
-    assert missing.status_code == 404
+
+def bearer(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def config(tmp_path: Path, tokens: dict[str, SecretStr] = TOKENS) -> ServerConfig:
+    return ServerConfig(tokens=tokens, data_dir=tmp_path / "farm")
+
+
+def build_app(
+    cfg: ServerConfig, clock: FakeClock, fake_adb: FakeAdbClient
+) -> tuple[FastAPI, FakeBuildProvider]:
+    provider = FakeBuildProvider(Framework.PREBUILT, "org.example.app", b"PK", {"aapt2": "9"})
+    return create_app(cfg, fake_adb, clock, {Framework.PREBUILT: provider}), provider
+
+
+@asynccontextmanager
+async def serving(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://farm") as client,
+    ):
+        yield client
+
+
+def test_config_without_tokens_is_not_accepted_as_open_mode(
+    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
+) -> None:
+    with pytest.raises(ConfigInvalid, match="at least one API token"):
+        build_app(config(tmp_path, {}), clock, fake_adb)
+    with pytest.raises(ValidationError):
+        ServerConfig.model_validate({"data_dir": str(tmp_path)})
+
+
+def test_config_rejects_unknown_keys(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError):
+        ServerConfig.model_validate({"tokens": {}, "data_dir": str(tmp_path), "open_mode": True})
+
+
+def test_config_never_shows_tokens_in_repr(tmp_path: Path) -> None:
+    assert ALICE not in repr(config(tmp_path))
+
+
+async def test_every_path_needs_a_token_including_health(
+    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
+) -> None:
+    app, _ = build_app(config(tmp_path), clock, fake_adb)
+    async with serving(app) as client:
+        health = await client.get("/health")
+        unknown = await client.get("/nope")
+        wrong = await client.get("/health", headers=bearer("x" * 40))
+    assert [health.status_code, unknown.status_code, wrong.status_code] == [401, 401, 401]
+    assert health.json()["error"]["code"] == "unauthorized"
+
+
+async def test_authenticated_request_reaches_a_route(
+    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
+) -> None:
+    app, _ = build_app(config(tmp_path), clock, fake_adb)
+    async with serving(app) as client:
+        health = await client.get("/health", headers=bearer(ALICE))
+        devices = await client.get("/devices", headers=bearer(ALICE))
+    assert health.status_code == 200
+    assert health.json() == {"status": "ok"}
+    assert devices.status_code == 200
+    assert devices.json() == []
+
+
+async def test_submitted_build_runs_and_is_visible_only_to_its_owner(
+    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
+) -> None:
+    app, _ = build_app(config(tmp_path), clock, fake_adb)
+    async with serving(app) as client:
+        accepted = await client.post("/builds", json=BUILD_BODY, headers=bearer(ALICE))
+        assert accepted.status_code == 202
+        await app.state.services.runner.join()
+        job_id, build_id = accepted.json()["job_id"], accepted.json()["build_id"]
+        mine = await client.get(f"/jobs/{job_id}", headers=bearer(ALICE))
+        theirs = await client.get(f"/jobs/{job_id}", headers=bearer(BOB))
+        their_build = await client.get(f"/builds/{build_id}", headers=bearer(BOB))
+    assert mine.json()["state"] == "succeeded"
+    assert theirs.status_code == 404
+    assert their_build.status_code == 404
+
+
+async def test_shutdown_stops_the_runner_and_closes_the_database(
+    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
+) -> None:
+    app, _ = build_app(config(tmp_path), clock, fake_adb)
+    async with serving(app):
+        services = app.state.services
+        runner = services.runner
+        connections = [services.sessions_conn, services.audit._conn, services.jobs._conn]
+        with pytest.raises(RunnerAlreadyRunningError):
+            async with runner.running():
+                pass
+    # Not RunnerAlreadyRunningError: the workers stopped, and the store's connection is shut.
+    with pytest.raises(ValueError, match="no active connection"):
+        async with runner.running():
+            pass
+    for connection in connections:
+        with pytest.raises(ValueError, match="no active connection"):
+            await connection.execute("SELECT 1")
+
+
+async def queue_while_stopped(cfg: ServerConfig, clock: FakeClock, owner: str) -> tuple[str, str]:
+    """Leave a queued job in the farm database the way a stopped process would."""
+    cfg.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    conn = await open_database(cfg.data_dir / "devicefarm.db")
+    try:
+        await migrate(conn)
+        worktree = cfg.data_dir / "tree"
+        worktree.mkdir(exist_ok=True)
+        runner = JobRunner(
+            JobStore(conn, clock),
+            BuildStore(cfg.data_dir / "builds", os.geteuid()),
+            {
+                Framework.PREBUILT: FakeBuildProvider(
+                    Framework.PREBUILT, "org.example.app", b"PK", {}
+                )
+            },
+            RunnerSettings(
+                workers=1,
+                max_queued=3,
+                max_active_per_caller=3,
+                output_root=cfg.data_dir / "outputs",
+                known_callers=frozenset(cfg.tokens),
+                new_job_id=lambda: JobId(f"job-old-{owner}"),
+                new_build_id=lambda: BuildId(f"build-old-{owner}"),
+            ),
+        )
+        request = BuildJobRequest(Framework.PREBUILT, SHA, worktree, 60, None, None)
+        return await runner.submit_build(request, owner)
+    finally:
+        await conn.close()
+
+
+async def test_restart_requeues_known_callers_and_fails_removed_ones(
+    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
+) -> None:
+    cfg = config(tmp_path)
+    kept, _ = await queue_while_stopped(cfg, clock, "alice")
+    removed, _ = await queue_while_stopped(cfg, clock, "bob")
+    app, _ = build_app(config(tmp_path, {"alice": SecretStr(ALICE)}), clock, fake_adb)
+    async with serving(app) as client:
+        await app.state.services.runner.join()
+        requeued = await client.get(f"/jobs/{kept}", headers=bearer(ALICE))
+    assert requeued.json()["state"] == "succeeded"
+    async with (
+        aiosqlite.connect(cfg.data_dir / "devicefarm.db") as conn,
+        conn.execute("SELECT state, error_code FROM jobs WHERE id = ?", (removed,)) as cursor,
+    ):
+        assert tuple(await cursor.fetchone() or ()) == ("failed", "job_interrupted")
