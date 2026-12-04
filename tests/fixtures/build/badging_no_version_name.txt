@@ -1,0 +1,2 @@
+package: name='org.example.bare' versionCode='1'
+sdkVersion:'21'
