@@ -36,7 +36,9 @@ def test_paths_outside_the_repo_are_denied_even_for_wp01() -> None:
 
 
 def test_other_worktrees_are_denied(monkeypatch: pytest.MonkeyPatch) -> None:
-    other = Path(tempfile.gettempdir()) / "df-wp02"
+    # `worktrees()` yields resolved paths, so the fake must be resolved too; on macOS the
+    # temp dir is reached through a symlink and an unresolved fake would not match.
+    other = (Path(tempfile.gettempdir()) / "df-wp02").resolve()
     monkeypatch.setattr(wp_guard, "worktrees", lambda: [wp_guard.ROOT, other])
     reason = wp_guard.check(str(other / "src/devicefarm/adb/x.py"), "01")
     assert reason is not None
