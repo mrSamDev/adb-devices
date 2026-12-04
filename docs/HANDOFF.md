@@ -19,8 +19,7 @@ No worktree or branch exists for it any more (the old `wp/09-rest-api` branch wa
   5. `BearerAuthenticator` validates caller names (`^[a-z0-9][a-z0-9_.-]{0,63}$`, reject a leading `~`) and has a test that `~unowned` is rejected. The migration comment depends on this rule.
   6. Test fixtures that insert into `jobs` supply `owner`.
 - Then: reviewer plus security reviewer on the delta, then merge.
-- Approved and done on `architect/mount-api` (not merged): `app.py` mounts `create_api` and owns the lifespan; see `docs/reports/WP-01.md`, section "Mount the API". Nothing serves the MCP server or `DisplayGuard` yet.
-- Until the ownership round lands, any authenticated caller can read or cancel any job, build, log or artifact.
+- Done on `architect/mount-api` (not merged; approved by the Integrator in the session): `app.py` mounts `create_api` and owns the lifespan; see `docs/reports/WP-01.md`, section "Mount the API". Not wired: the MCP server, `DisplayGuard`, the discovery loop and `LeaseService.sweep_expired` (so `/devices` is always `[]` and an expired lease keeps its device until swept). No entry point or loader builds `ServerConfig`. Artifact retention is `{}` (keep forever). Startup does synchronous filesystem I/O on the event loop.
 
 ### WP02 native sample app — never compiled, never reviewed
 
