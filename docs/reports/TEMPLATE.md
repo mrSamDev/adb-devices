@@ -1,13 +1,13 @@
 # WP-NN: <name>
 
 ## Built
-- 
+-
 
 ## Faked
-- 
+-
 
 ## Open issues
-- 
+-
 
 ## Contract requests
 - None
