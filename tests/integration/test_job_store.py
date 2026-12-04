@@ -140,6 +140,8 @@ async def test_submit_stores_owner_and_payload(store: JobStore) -> None:
     await store.submit_build(submission())
     job = await store.get_job(JobId("job-1"), OWNER)
     assert (job.owner, job.payload_json) == (OWNER, PAYLOAD)
+    assert PAYLOAD not in repr(job)
+    assert "payload_json" not in job.model_dump()
 
 
 async def test_another_callers_job_is_indistinguishable_from_a_missing_one(

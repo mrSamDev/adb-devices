@@ -85,7 +85,7 @@ class JobRecord(_Record):
     error_message: str | None
     owner: str
     # Holds the caller's host worktree path; stored for restart, never serialised to clients.
-    payload_json: str | None = Field(exclude=True)
+    payload_json: str | None = Field(exclude=True, repr=False)
 
 
 class BuildRecord(_Record):

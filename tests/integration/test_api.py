@@ -527,3 +527,17 @@ async def test_another_callers_job_build_log_and_artifacts_look_like_missing_one
     mine = await farm.client.get("/jobs/job-1", headers=farm.as_(ALICE))
     assert mine.json()["state"] == "running"
     gate.release.set()
+
+
+async def test_job_and_build_responses_carry_neither_payload_nor_worktree(
+    farm: Farm, tmp_path: Path
+) -> None:
+    await farm.client.post("/builds", json=build_body(tmp_path), headers=farm.as_(ALICE))
+    await farm.runner.join()
+    for path in ("/jobs/job-1", "/builds/build-1"):
+        body = (await farm.client.get(path, headers=farm.as_(ALICE))).text
+        assert "payload_json" not in body, path
+        assert str(tmp_path) not in body, path
+    cancel = await farm.client.post("/jobs/job-1/cancel", headers=farm.as_(ALICE))
+    assert "payload_json" not in cancel.text
+    assert str(tmp_path) not in cancel.text
