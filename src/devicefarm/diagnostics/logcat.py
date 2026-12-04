@@ -1,0 +1,57 @@
+"""Bounded, redacted logcat windows."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Final
+
+from devicefarm.contracts.ids import AdbSerial
+from devicefarm.contracts.protocols import AdbClient
+from devicefarm.diagnostics.redaction import redact
+
+# threadtime format: "MM-DD HH:MM:SS.mmm PID TID L TAG: message"
+_TAG: Final = re.compile(r"^\d\d-\d\d \d\d:\d\d:\d\d\.\d+\s+\d+\s+\d+\s+[VDIWEFA]\s+(.+?)\s*:")
+
+
+@dataclass(frozen=True, slots=True)
+class LogcatWindow:
+    """Redacted log text; `truncated` means older lines were dropped to fit the cap."""
+
+    text: str
+    truncated: bool
+
+
+def window_logcat(text: str, tags: set[str] | None, max_bytes: int) -> LogcatWindow:
+    """Filter `text` to `tags`, redact it, then keep the newest whole lines within `max_bytes`.
+
+    Redaction runs before the cap so a secret split by truncation can never survive.
+    Lines that are not threadtime records (buffer banners) are dropped when filtering.
+    """
+    if max_bytes <= 0:
+        raise ValueError(f"max_bytes must be positive, got {max_bytes}")
+    lines = text.splitlines()
+    if tags is not None:
+        lines = [line for line in lines if _tag_of(line) in tags]
+    kept: list[str] = []
+    used = 0
+    for line in reversed(redact("\n".join(lines)).splitlines()):
+        used += len(line.encode()) + 1
+        if used > max_bytes:
+            break
+        kept.append(line)
+    kept.reverse()
+    return LogcatWindow("".join(f"{line}\n" for line in kept), truncated=len(kept) < len(lines))
+
+
+def _tag_of(line: str) -> str | None:
+    match = _TAG.match(line)
+    return match.group(1) if match else None
+
+
+async def capture_logcat(
+    adb: AdbClient, serial: AdbSerial, since: datetime | None, tags: set[str] | None, max_bytes: int
+) -> LogcatWindow:
+    """Read logcat from the device and return the bounded, redacted window."""
+    return window_logcat(await adb.logcat(serial, since), tags, max_bytes)
