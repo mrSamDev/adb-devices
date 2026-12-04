@@ -47,7 +47,8 @@ async def db(tmp_path: Path) -> AsyncIterator[aiosqlite.Connection]:
     conn = await open_database(tmp_path / "farm.db")
     await migrate(conn)
     await conn.execute(
-        "INSERT INTO jobs (id, kind, state, created_at) VALUES ('j-1', 'build', 'succeeded', ?)",
+        "INSERT INTO jobs (id, kind, state, created_at, owner)"
+        " VALUES ('j-1', 'build', 'succeeded', ?, 'alice')",
         (NOW.isoformat(),),
     )
     await conn.execute(

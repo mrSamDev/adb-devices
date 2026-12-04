@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import ClassVar, Final
 
 import aiosqlite
-from pydantic import AwareDatetime, BaseModel, ConfigDict
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from devicefarm.contracts.errors import BuildFailed, DeviceFarmError
 from devicefarm.contracts.ids import BuildId, JobId
@@ -23,6 +23,7 @@ from devicefarm.contracts.protocols import Clock
 from devicefarm.contracts.states import Framework, JobState
 
 BUILD_KIND: Final = "build"
+UNOWNED: Final = "~unowned"
 _TERMINAL: Final = (
     JobState.SUCCEEDED,
     JobState.FAILED,
@@ -82,6 +83,9 @@ class JobRecord(_Record):
     finished_at: AwareDatetime | None
     error_code: str | None
     error_message: str | None
+    owner: str
+    # Holds the caller's host worktree path; stored for restart, never serialised to clients.
+    payload_json: str | None = Field(exclude=True)
 
 
 class BuildRecord(_Record):
@@ -105,6 +109,18 @@ class BuildSubmission:
     framework: Framework
     commit_sha: str
     worktree: Path
+    owner: str
+    payload_json: str
+
+
+@dataclass(frozen=True, slots=True)
+class QueuedBuild:
+    """A queued job that can be handed back to the workers after a restart."""
+
+    job_id: JobId
+    build_id: BuildId
+    owner: str
+    payload_json: str
 
 
 def _duplicate_error(err: sqlite3.IntegrityError, submission: BuildSubmission) -> Exception:
@@ -154,8 +170,9 @@ class JobStore:
             now = _utc_text(self._clock.now())
             try:
                 await self._conn.execute(
-                    "INSERT INTO jobs (id, kind, state, created_at) VALUES (?, ?, 'queued', ?)",
-                    (submission.job_id, BUILD_KIND, now),
+                    "INSERT INTO jobs (id, kind, state, created_at, owner, payload_json) "
+                    "VALUES (?, ?, 'queued', ?, ?, ?)",
+                    (submission.job_id, BUILD_KIND, now, submission.owner, submission.payload_json),
                 )
                 await self._conn.execute(
                     "INSERT INTO builds (id, job_id, framework, commit_sha, worktree, created_at) "
@@ -207,26 +224,26 @@ class JobStore:
             await self._conn.commit()
             return cursor.rowcount == 1
 
-    async def cancel(self, job_id: JobId) -> None:
-        """Mark a queued or running job cancelled.
+    async def cancel(self, job_id: JobId, caller: str) -> None:
+        """Mark a queued or running job of `caller` cancelled.
 
         Stopping whatever the job is executing is the runner's job; this only wins the
         state transition.
 
         Raises:
-            JobNotFoundError: No such job.
+            JobNotFoundError: No such job, or it belongs to another caller.
             JobAlreadyFinishedError: The job is already terminal.
         """
         async with self._write_lock:
             cursor = await self._conn.execute(
                 "UPDATE jobs SET state = 'cancelled', finished_at = ? "
-                "WHERE id = ? AND state IN ('queued', 'running')",
-                (_utc_text(self._clock.now()), job_id),
+                "WHERE id = ? AND owner = ? AND state IN ('queued', 'running')",
+                (_utc_text(self._clock.now()), job_id, caller),
             )
             await self._conn.commit()
             if cursor.rowcount == 1:
                 return
-            job = await self._fetch_job(job_id)
+            job = await self._fetch_job(job_id, caller)
             raise JobAlreadyFinishedError(
                 f"job {job_id} already {job.state}; nothing to cancel",
                 {"job_id": job_id, "state": job.state.value},
@@ -256,32 +273,49 @@ class JobStore:
             await self._conn.commit()
             return cursor.rowcount == 1
 
-    async def fail_interrupted(self) -> int:
-        """End jobs a previous process left queued or running; return how many.
+    async def fail_unresumable(self) -> int:
+        """End jobs a previous process cannot resume; return how many.
 
-        Their request parameters lived in memory, so they cannot resume.
+        Running jobs lost their build. Queued jobs without a stored request, or from before
+        ownership existed (`~unowned`), have no caller to run them for.
         """
         async with self._write_lock:
             cursor = await self._conn.execute(
                 "UPDATE jobs SET state = 'failed', finished_at = ?, "
                 "error_code = 'job_interrupted', "
                 "error_message = 'the farm restarted before this job finished; submit it again' "
-                "WHERE state IN ('queued', 'running')",
-                (_utc_text(self._clock.now()),),
+                "WHERE state = 'running' "
+                "OR (state = 'queued' AND (payload_json IS NULL OR owner = ?))",
+                (_utc_text(self._clock.now()), UNOWNED),
             )
             await self._conn.commit()
             return cursor.rowcount
 
-    async def get_job(self, job_id: JobId) -> JobRecord:
-        """Return the job; raises `JobNotFoundError`."""
-        async with self._write_lock:
-            return await self._fetch_job(job_id)
+    async def queued_builds(self) -> list[QueuedBuild]:
+        """Queued jobs with a stored request and a real owner, oldest first."""
+        async with (
+            self._write_lock,
+            self._conn.execute(
+                "SELECT jobs.id, builds.id, jobs.owner, jobs.payload_json FROM jobs "
+                "JOIN builds ON builds.job_id = jobs.id "
+                "WHERE jobs.state = 'queued' AND jobs.payload_json IS NOT NULL "
+                "AND jobs.owner != ? ORDER BY jobs.created_at, jobs.rowid",
+                (UNOWNED,),
+            ) as cursor,
+        ):
+            rows = await cursor.fetchall()
+        return [QueuedBuild(JobId(r[0]), BuildId(r[1]), r[2], r[3]) for r in rows]
 
-    async def _fetch_job(self, job_id: JobId) -> JobRecord:
+    async def get_job(self, job_id: JobId, caller: str) -> JobRecord:
+        """Return the job if `caller` owns it; raises `JobNotFoundError` otherwise."""
+        async with self._write_lock:
+            return await self._fetch_job(job_id, caller)
+
+    async def _fetch_job(self, job_id: JobId, caller: str) -> JobRecord:
         async with self._conn.execute(
             "SELECT id, kind, state, created_at, started_at, finished_at, error_code, "
-            "error_message FROM jobs WHERE id = ?",
-            (job_id,),
+            "error_message, owner, payload_json FROM jobs WHERE id = ? AND owner = ?",
+            (job_id, caller),
         ) as cursor:
             row = await cursor.fetchone()
         if row is None:
@@ -295,10 +329,12 @@ class JobStore:
             finished_at=_optional_time(row[5]),
             error_code=row[6],
             error_message=row[7],
+            owner=row[8],
+            payload_json=row[9],
         )
 
-    async def get_build(self, build_id: BuildId) -> BuildRecord:
-        """Return the build; raises `BuildNotFoundError`.
+    async def get_build(self, build_id: BuildId, caller: str) -> BuildRecord:
+        """Return the build if `caller` owns its job; raises `BuildNotFoundError` otherwise.
 
         Takes the write lock too: on a shared connection an unlocked read would see another
         task's uncommitted half of a submission.
@@ -306,9 +342,11 @@ class JobStore:
         async with (
             self._write_lock,
             self._conn.execute(
-                "SELECT id, job_id, framework, commit_sha, created_at, manifest_json, apk_path "
-                "FROM builds WHERE id = ?",
-                (build_id,),
+                "SELECT builds.id, builds.job_id, builds.framework, builds.commit_sha, "
+                "builds.created_at, builds.manifest_json, builds.apk_path FROM builds "
+                "JOIN jobs ON jobs.id = builds.job_id "
+                "WHERE builds.id = ? AND jobs.owner = ?",
+                (build_id, caller),
             ) as cursor,
         ):
             row = await cursor.fetchone()

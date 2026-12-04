@@ -1,7 +1,7 @@
 """Bounded worker pool that executes queued build jobs.
 
-Job state lives in SQLite (`JobStore`); the request parameters of a queued job live in
-memory, so a restart fails what was left rather than resuming it. Cancelling a running
+Job state and the request parameters of queued jobs live in SQLite (`JobStore`), so a
+restart re-queues what had not started and fails what was running. Cancelling a running
 job cancels its build task, and the container runner removes the container on
 cancellation before the task ends.
 """
@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar, Final
 
+from pydantic import BaseModel, ConfigDict, ValidationError
+
 from devicefarm.build.store import BuildStore
 from devicefarm.contracts.errors import BuildTimeout, ConfigInvalid, DeviceFarmError
 from devicefarm.contracts.ids import BuildId, JobId
@@ -25,7 +27,7 @@ from devicefarm.contracts.models import BuildOutput, BuildRequest
 from devicefarm.contracts.protocols import BuildProvider
 from devicefarm.contracts.states import Framework, JobState
 from devicefarm.diagnostics.redaction import redact
-from devicefarm.jobs.store import BuildSubmission, JobStore
+from devicefarm.jobs.store import BuildSubmission, JobStore, QueuedBuild
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +93,40 @@ class BuildJobRequest:
     target_framework: str | None = None
 
 
+class _StoredRequest(BaseModel):
+    """`BuildJobRequest` as persisted in `jobs.payload_json`."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    framework: Framework
+    commit_sha: str
+    worktree: str
+    timeout_seconds: int
+    project_file: str | None
+    target_framework: str | None
+
+    @classmethod
+    def of(cls, request: BuildJobRequest) -> _StoredRequest:
+        return cls(
+            framework=request.framework,
+            commit_sha=request.commit_sha,
+            worktree=str(request.worktree),
+            timeout_seconds=request.timeout_seconds,
+            project_file=request.project_file,
+            target_framework=request.target_framework,
+        )
+
+    def to_request(self) -> BuildJobRequest:
+        return BuildJobRequest(
+            framework=self.framework,
+            commit_sha=self.commit_sha,
+            worktree=Path(self.worktree),
+            timeout_seconds=self.timeout_seconds,
+            project_file=self.project_file,
+            target_framework=self.target_framework,
+        )
+
+
 class JobRunner:
     """Accepts build jobs and runs them on a fixed number of workers."""
 
@@ -107,7 +143,7 @@ class JobRunner:
         self._settings = settings
         self._queue: asyncio.Queue[JobId] = asyncio.Queue()
         self._reserved = 0
-        self._requests: dict[JobId, tuple[BuildId, BuildJobRequest]] = {}
+        self._requests: dict[JobId, tuple[BuildId, BuildJobRequest, str]] = {}
         self._owners: dict[JobId, str] = {}
         self._reserved_by: dict[str, int] = {}
         self._running: dict[JobId, asyncio.Task[None]] = {}
@@ -150,29 +186,40 @@ class JobRunner:
             job_id, build_id = self._settings.new_job_id(), self._settings.new_build_id()
             await self._store.submit_build(
                 BuildSubmission(
-                    job_id, build_id, request.framework, request.commit_sha, request.worktree
+                    job_id,
+                    build_id,
+                    request.framework,
+                    request.commit_sha,
+                    request.worktree,
+                    caller,
+                    _StoredRequest.of(request).model_dump_json(),
                 )
             )
-            self._requests[job_id] = (build_id, request)
-            self._owners[job_id] = caller
-            self._queue.put_nowait(job_id)
+            self._enqueue(job_id, build_id, request, caller)
         finally:
             self._reserved -= 1
             self._reserved_by[caller] -= 1
         return job_id, build_id
 
+    def _enqueue(
+        self, job_id: JobId, build_id: BuildId, request: BuildJobRequest, caller: str
+    ) -> None:
+        self._requests[job_id] = (build_id, request, caller)
+        self._owners[job_id] = caller
+        self._queue.put_nowait(job_id)
+
     def _active_for(self, caller: str) -> int:
         owned = sum(1 for owner in self._owners.values() if owner == caller)
         return owned + self._reserved_by.get(caller, 0)
 
-    async def cancel(self, job_id: JobId) -> None:
-        """Cancel a queued or running job; returns once its build task has ended.
+    async def cancel(self, job_id: JobId, caller: str) -> None:
+        """Cancel a queued or running job of `caller`; returns once its build task has ended.
 
         Raises:
-            JobNotFoundError: No such job.
+            JobNotFoundError: No such job, or it belongs to another caller.
             JobAlreadyFinishedError: The job is already terminal.
         """
-        await self._store.cancel(job_id)
+        await self._store.cancel(job_id, caller)
         self._owners.pop(job_id, None)
         task = self._running.get(job_id)
         if task is not None:
@@ -187,10 +234,12 @@ class JobRunner:
     async def running(self) -> AsyncIterator[None]:
         """Run the workers for the duration of the block.
 
-        Jobs a previous process left queued or running are failed first. On exit the
-        workers are cancelled, which cancels their builds.
+        Jobs a previous process left running are failed and its queued jobs are put back
+        in the queue first. On exit the workers are cancelled, which cancels their builds.
         """
-        await self._store.fail_interrupted()
+        await self._store.fail_unresumable()
+        for queued in await self._store.queued_builds():
+            await self._requeue(queued)
         workers: deque[asyncio.Task[None]] = deque()
         async with asyncio.TaskGroup() as group:
             try:
@@ -201,6 +250,21 @@ class JobRunner:
                 for worker in workers:
                     worker.cancel()
 
+    async def _requeue(self, queued: QueuedBuild) -> None:
+        try:
+            request = _StoredRequest.model_validate_json(queued.payload_json).to_request()
+        except ValidationError:
+            logger.exception("stored build request is unreadable", extra={"job_id": queued.job_id})
+            if await self._store.claim(queued.job_id):
+                await self._store.finish(
+                    queued.job_id,
+                    JobState.FAILED,
+                    _INTERRUPTED,
+                    "the stored request could not be read; submit it again",
+                )
+            return
+        self._enqueue(queued.job_id, queued.build_id, request, queued.owner)
+
     async def _work(self) -> None:
         while True:
             job_id = await self._queue.get()
@@ -210,7 +274,7 @@ class JobRunner:
                 self._queue.task_done()
 
     async def _run(self, job_id: JobId) -> None:
-        build_id, request = self._requests.pop(job_id)
+        build_id, request, owner = self._requests.pop(job_id)
         if not await self._store.claim(job_id):
             return
         # A bare task, not a TaskGroup child: a failing build must not cancel its siblings,
@@ -220,7 +284,7 @@ class JobRunner:
         try:
             # A cancel that landed between the claim and the registration above found no
             # task to stop, so look once more.
-            if (await self._store.get_job(job_id)).state is JobState.CANCELLED:
+            if (await self._store.get_job(job_id, owner)).state is JobState.CANCELLED:
                 task.cancel()
             await asyncio.wait({task})
         except asyncio.CancelledError:

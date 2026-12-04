@@ -166,29 +166,29 @@ async def submit_build(
             details={"job_id": job_id, "framework": body.framework.value},
         )
     except AuditUnavailableError:
-        await services.runner.cancel(job_id)
+        await services.runner.cancel(job_id, caller)
         raise
     response.headers["Location"] = f"/jobs/{job_id}"
     return JobAccepted(job_id=job_id, build_id=build_id)
 
 
 @router.get("/builds/{build_id}")
-async def get_build(build_id: BuildId, services: Services) -> BuildResponse:
-    """Build identity, manifest once built, and its job."""
-    build = await services.jobs.get_build(build_id)
+async def get_build(build_id: BuildId, services: Services, caller: Caller) -> BuildResponse:
+    """Build identity, manifest once built, and its job; only for the caller who submitted it."""
+    build = await services.jobs.get_build(build_id, caller)
     return BuildResponse(
         build_id=build.id,
         framework=build.framework,
         commit_sha=build.commit_sha,
         manifest=build.manifest,
-        job=await services.jobs.get_job(build.job_id),
+        job=await services.jobs.get_job(build.job_id, caller),
     )
 
 
 @router.get("/builds/{build_id}/log", responses={200: {"content": {"text/plain": {}}}})
-async def get_build_log(build_id: BuildId, services: Services) -> PlainTextResponse:
+async def get_build_log(build_id: BuildId, services: Services, caller: Caller) -> PlainTextResponse:
     """The build log with secrets redacted; stored logs are untrusted and unredacted."""
-    build = await services.jobs.get_build(build_id)
+    build = await services.jobs.get_build(build_id, caller)
     if build.apk_path is None:
         raise BuildNotFoundError(
             f"build {build_id} has no stored log yet; poll its job until it succeeds",
@@ -200,42 +200,46 @@ async def get_build_log(build_id: BuildId, services: Services) -> PlainTextRespo
 
 
 @router.get("/jobs/{job_id}")
-async def get_job(job_id: JobId, services: Services) -> JobRecord:
+async def get_job(job_id: JobId, services: Services, caller: Caller) -> JobRecord:
     """Job state; poll until it is terminal."""
-    return await services.jobs.get_job(job_id)
+    return await services.jobs.get_job(job_id, caller)
 
 
 @router.post("/jobs/{job_id}/cancel")
 async def cancel_job(job_id: JobId, services: Services, caller: Caller) -> JobRecord:
-    """Cancel a queued or running job.
+    """Cancel a queued or running job the caller submitted.
 
-    The job is marked cancelled first; a running build is then stopped (its container
-    removed) before the response is sent.
+    The attempt is audited first, then the job is marked cancelled; a running build is
+    stopped (its container removed) before the response is sent.
     """
     await services.audit.record(caller, "job.cancel", details={"job_id": job_id})
     try:
-        await services.runner.cancel(job_id)
+        await services.runner.cancel(job_id, caller)
     except (JobNotFoundError, JobAlreadyFinishedError) as err:
         await services.audit.record(
             caller, "job.cancel_denied", details={"job_id": job_id, "code": err.code}
         )
         raise
-    return await services.jobs.get_job(job_id)
+    return await services.jobs.get_job(job_id, caller)
 
 
 @router.get("/artifacts/{artifact_id}")
-async def get_artifact(artifact_id: ArtifactId, services: Services) -> ArtifactRecord:
+async def get_artifact(
+    artifact_id: ArtifactId, services: Services, caller: Caller
+) -> ArtifactRecord:
     """Artifact metadata: kind, checksum, build ID and commit SHA."""
-    return await services.artifacts.record(artifact_id)
+    return await _owned_artifact(services, artifact_id, caller)
 
 
 @router.get(
     "/artifacts/{artifact_id}/content",
     responses={200: {"content": {"application/octet-stream": {}}}},
 )
-async def get_artifact_content(artifact_id: ArtifactId, services: Services) -> Response:
+async def get_artifact_content(
+    artifact_id: ArtifactId, services: Services, caller: Caller
+) -> Response:
     """Artifact bytes, served as a download so a stored page or SVG cannot run in a browser."""
-    record = await services.artifacts.record(artifact_id)
+    record = await _owned_artifact(services, artifact_id, caller)
     content = await services.artifacts.get(artifact_id)
     return Response(
         content,
@@ -245,6 +249,15 @@ async def get_artifact_content(artifact_id: ArtifactId, services: Services) -> R
             "Content-Disposition": f'attachment; filename="{artifact_id}"',
         },
     )
+
+
+async def _owned_artifact(
+    services: ApiServices, artifact_id: ArtifactId, caller: str
+) -> ArtifactRecord:
+    """An artifact belongs to whoever owns the build it is tied to."""
+    record = await services.artifacts.record(artifact_id)
+    await services.jobs.get_build(record.meta.build_id, caller)
+    return record
 
 
 async def _read_log(path: Path) -> bytes:

@@ -255,7 +255,7 @@ async def test_cancel_running_job_then_cancel_again_is_409(farm: Farm, tmp_path:
     assert isinstance(gate, GatedProvider)
     await farm.client.post("/builds", json=build_body(tmp_path), headers=farm.as_(ALICE))
     await gate.started.get()
-    cancelled = await farm.client.post("/jobs/job-1/cancel", headers=farm.as_(BOB))
+    cancelled = await farm.client.post("/jobs/job-1/cancel", headers=farm.as_(ALICE))
     assert cancelled.status_code == 200
     assert cancelled.json()["state"] == "cancelled"
     assert gate.active == 0
@@ -264,7 +264,7 @@ async def test_cancel_running_job_then_cancel_again_is_409(farm: Farm, tmp_path:
     assert again.json()["error"]["details"]["state"] == "cancelled"
     assert await farm.rows("SELECT actor, action FROM audit_events ORDER BY id") == [
         ("alice", "build.submit"),
-        ("bob", "job.cancel"),
+        ("alice", "job.cancel"),
         ("alice", "job.cancel"),
         ("alice", "job.cancel_denied"),
     ]
@@ -288,7 +288,10 @@ async def test_full_queue_is_429_and_stores_nothing(farm: Farm, tmp_path: Path) 
     gate.release.set()
 
 
-async def test_artifact_metadata_and_content_are_served_as_downloads(farm: Farm) -> None:
+async def test_artifact_metadata_and_content_are_served_as_downloads(
+    farm: Farm, tmp_path: Path
+) -> None:
+    await farm.client.post("/builds", json=build_body(tmp_path), headers=farm.as_(ALICE))
     record = await farm.artifacts.put(
         b"<svg onload=alert(1)>",
         ArtifactMeta(
@@ -423,7 +426,7 @@ async def test_one_token_cannot_starve_another(farm: Farm, tmp_path: Path) -> No
 async def test_job_error_text_does_not_leak_host_paths(farm: Farm, tmp_path: Path) -> None:
     await farm.client.post("/builds", json=build_body(tmp_path), headers=farm.as_(ALICE))
     await farm.runner.join()
-    response = await farm.client.get("/jobs/job-1", headers=farm.as_(BOB))
+    response = await farm.client.get("/jobs/job-1", headers=farm.as_(ALICE))
     assert response.json()["error_code"] == "config_invalid"
     assert "/srv" not in response.text
     assert str(tmp_path) not in response.text
@@ -485,3 +488,37 @@ async def test_audit_failure_on_submit_cancels_the_job_the_client_never_saw(
     response = await farm.client.post("/builds", json=build_body(tmp_path), headers=farm.as_(ALICE))
     assert response.status_code == 503
     assert await farm.rows("SELECT state FROM jobs") == [("cancelled",)]
+
+
+@pytest.mark.parametrize("build_provider", [GatedProvider()], indirect=True)
+async def test_another_callers_job_build_log_and_artifacts_look_like_missing_ones(
+    farm: Farm, tmp_path: Path
+) -> None:
+    gate = farm.runner._providers[Framework.PREBUILT]  # to learn when it started
+    assert isinstance(gate, GatedProvider)
+    await farm.client.post("/builds", json=build_body(tmp_path), headers=farm.as_(ALICE))
+    await gate.started.get()
+    record = await farm.artifacts.put(
+        b"png",
+        ArtifactMeta(
+            kind=ArtifactKind.SCREENSHOT,
+            media_type="image/png",
+            build_id=BuildId("build-1"),
+            commit_sha=SHA,
+        ),
+    )
+    attempts = [
+        ("GET", "/jobs/job-1", "job_not_found"),
+        ("POST", "/jobs/job-1/cancel", "job_not_found"),
+        ("GET", "/builds/build-1", "build_not_found"),
+        ("GET", "/builds/build-1/log", "build_not_found"),
+        ("GET", f"/artifacts/{record.id}", "build_not_found"),
+        ("GET", f"/artifacts/{record.id}/content", "build_not_found"),
+    ]
+    for method, path, code in attempts:
+        response = await farm.client.request(method, path, headers=farm.as_(BOB))
+        assert (response.status_code, response.json()["error"]["code"]) == (404, code), path
+    assert await farm.rows("SELECT state FROM jobs") == [("running",)]
+    mine = await farm.client.get("/jobs/job-1", headers=farm.as_(ALICE))
+    assert mine.json()["state"] == "running"
+    gate.release.set()

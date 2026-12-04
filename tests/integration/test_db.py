@@ -114,7 +114,8 @@ async def test_state_check_constraints_match_enums(
     sql = {
         "sessions": "INSERT INTO sessions (id, device_id, owner, state, created_at,"
         " heartbeat_at, expires_at) VALUES (?, 'd-1', 'agent', ?, ?, ?, ?)",
-        "jobs": "INSERT INTO jobs (id, kind, state, created_at) VALUES (?, 'build', ?, ?)",
+        "jobs": "INSERT INTO jobs (id, kind, state, created_at, owner)"
+        " VALUES (?, 'build', ?, ?, 'alice')",
     }[table]
     for i, value in enumerate([*[v.value for v in enum], "bogus"]):
         params = (f"x-{i}", value, ts, ts, ts) if table == "sessions" else (f"x-{i}", value, ts)

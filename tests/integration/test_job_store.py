@@ -26,6 +26,8 @@ from devicefarm.testing.fakes import FakeClock
 pytestmark = pytest.mark.integration
 
 SHA = "a" * 40
+OWNER = "alice"
+PAYLOAD = '{"timeout_seconds": 30}'
 
 
 def submission(n: int = 1, build: str | None = None) -> BuildSubmission:
@@ -35,6 +37,8 @@ def submission(n: int = 1, build: str | None = None) -> BuildSubmission:
         framework=Framework.PREBUILT,
         commit_sha=SHA,
         worktree=Path("/srv/wt/app"),
+        owner=OWNER,
+        payload_json=PAYLOAD,
     )
 
 
@@ -53,8 +57,8 @@ def store(conn: aiosqlite.Connection, clock: FakeClock) -> JobStore:
 
 async def test_submit_creates_queued_job_and_build(store: JobStore) -> None:
     await store.submit_build(submission())
-    job = await store.get_job(JobId("job-1"))
-    build = await store.get_build(BuildId("build-1"))
+    job = await store.get_job(JobId("job-1"), OWNER)
+    build = await store.get_build(BuildId("build-1"), OWNER)
     assert job.state is JobState.QUEUED
     assert job.kind == "build"
     assert job.started_at is None
@@ -69,14 +73,14 @@ async def test_duplicate_build_id_is_refused_and_leaves_no_orphan_job(store: Job
         await store.submit_build(submission(2, build="build-1"))
     assert err.value.details["build_id"] == "build-1"
     with pytest.raises(JobNotFoundError):
-        await store.get_job(JobId("job-2"))
+        await store.get_job(JobId("job-2"), OWNER)
 
 
 async def test_claim_is_single_winner(store: JobStore, clock: FakeClock) -> None:
     await store.submit_build(submission())
     wins = await asyncio.gather(*(store.claim(JobId("job-1")) for _ in range(20)))
     assert wins.count(True) == 1
-    job = await store.get_job(JobId("job-1"))
+    job = await store.get_job(JobId("job-1"), OWNER)
     assert job.state is JobState.RUNNING
     assert job.started_at == clock.now()
 
@@ -87,7 +91,7 @@ async def test_finish_only_applies_to_running_jobs(store: JobStore) -> None:
     await store.claim(JobId("job-1"))
     assert await store.finish(JobId("job-1"), JobState.FAILED, "build_failed", "boom")
     assert not await store.finish(JobId("job-1"), JobState.SUCCEEDED)
-    job = await store.get_job(JobId("job-1"))
+    job = await store.get_job(JobId("job-1"), OWNER)
     assert (job.state, job.error_code, job.error_message) == (
         JobState.FAILED,
         "build_failed",
@@ -100,10 +104,10 @@ async def test_cancel_from_queued_and_running_but_not_twice(store: JobStore) -> 
     await store.submit_build(submission(1))
     await store.submit_build(submission(2))
     await store.claim(JobId("job-2"))
-    await store.cancel(JobId("job-1"))
-    await store.cancel(JobId("job-2"))
+    await store.cancel(JobId("job-1"), OWNER)
+    await store.cancel(JobId("job-2"), OWNER)
     with pytest.raises(JobAlreadyFinishedError) as err:
-        await store.cancel(JobId("job-1"))
+        await store.cancel(JobId("job-1"), OWNER)
     assert err.value.details["state"] == "cancelled"
     assert not await store.claim(JobId("job-1"))
     assert not await store.finish(JobId("job-2"), JobState.SUCCEEDED)
@@ -111,7 +115,7 @@ async def test_cancel_from_queued_and_running_but_not_twice(store: JobStore) -> 
 
 async def test_cancel_unknown_job(store: JobStore) -> None:
     with pytest.raises(JobNotFoundError) as err:
-        await store.cancel(JobId("nope"))
+        await store.cancel(JobId("nope"), OWNER)
     assert err.value.details["job_id"] == "nope"
 
 
@@ -127,27 +131,78 @@ async def test_record_build_stores_manifest(store: JobStore) -> None:
     )
     await store.claim(JobId("job-1"))
     assert await store.record_build(manifest, Path("/var/builds/build-1/app.apk"))
-    build = await store.get_build(BuildId("build-1"))
+    build = await store.get_build(BuildId("build-1"), OWNER)
     assert build.manifest == manifest
     assert build.apk_path == Path("/var/builds/build-1/app.apk")
 
 
-async def test_fail_interrupted_ends_queued_and_running_only(store: JobStore) -> None:
+async def test_submit_stores_owner_and_payload(store: JobStore) -> None:
+    await store.submit_build(submission())
+    job = await store.get_job(JobId("job-1"), OWNER)
+    assert (job.owner, job.payload_json) == (OWNER, PAYLOAD)
+
+
+async def test_another_callers_job_is_indistinguishable_from_a_missing_one(
+    store: JobStore,
+) -> None:
+    await store.submit_build(submission())
+    with pytest.raises(JobNotFoundError) as theirs:
+        await store.get_job(JobId("job-1"), "bob")
+    with pytest.raises(JobNotFoundError) as missing:
+        await store.get_job(JobId("job-9"), "bob")
+    assert theirs.value.message.replace("job-1", "X") == missing.value.message.replace("job-9", "X")
+    assert theirs.value.details.keys() == missing.value.details.keys()
+
+
+async def test_cancel_by_another_caller_changes_nothing(store: JobStore) -> None:
+    await store.submit_build(submission())
+    with pytest.raises(JobNotFoundError):
+        await store.cancel(JobId("job-1"), "bob")
+    assert (await store.get_job(JobId("job-1"), OWNER)).state is JobState.QUEUED
+
+
+async def test_build_is_visible_only_to_its_jobs_owner(store: JobStore) -> None:
+    await store.submit_build(submission())
+    with pytest.raises(BuildNotFoundError) as err:
+        await store.get_build(BuildId("build-1"), "bob")
+    assert err.value.details == {"build_id": "build-1"}
+    with pytest.raises(BuildNotFoundError):
+        await store.get_build(BuildId("build-9"), "bob")
+
+
+async def test_restart_fails_running_jobs_and_keeps_queued_ones_with_a_payload(
+    store: JobStore,
+) -> None:
     for n in (1, 2, 3):
         await store.submit_build(submission(n))
     await store.claim(JobId("job-2"))
     await store.claim(JobId("job-3"))
     await store.finish(JobId("job-3"), JobState.SUCCEEDED)
-    assert await store.fail_interrupted() == 2
-    one = await store.get_job(JobId("job-1"))
-    two = await store.get_job(JobId("job-2"))
-    three = await store.get_job(JobId("job-3"))
-    assert [one.state, two.state, three.state] == [
-        JobState.FAILED,
+    assert await store.fail_unresumable() == 1
+    states = [(await store.get_job(JobId(f"job-{n}"), OWNER)) for n in (1, 2, 3)]
+    assert [job.state for job in states] == [
+        JobState.QUEUED,
         JobState.FAILED,
         JobState.SUCCEEDED,
     ]
-    assert one.error_code == "job_interrupted"
+    assert states[1].error_code == "job_interrupted"
+    assert [
+        (q.job_id, q.build_id, q.owner, q.payload_json) for q in await store.queued_builds()
+    ] == [(JobId("job-1"), BuildId("build-1"), OWNER, PAYLOAD)]
+
+
+async def test_legacy_and_payloadless_queued_jobs_fail_on_restart(
+    store: JobStore, conn: aiosqlite.Connection
+) -> None:
+    await store.submit_build(submission(1))
+    await conn.execute("UPDATE jobs SET owner = '~unowned' WHERE id = 'job-1'")
+    await store.submit_build(submission(2))
+    await conn.execute("UPDATE jobs SET payload_json = NULL WHERE id = 'job-2'")
+    await conn.commit()
+    assert await store.fail_unresumable() == 2
+    assert await store.queued_builds() == []
+    async with conn.execute("SELECT state, error_code FROM jobs ORDER BY id") as cur:
+        assert await cur.fetchall() == [("failed", "job_interrupted")] * 2
 
 
 async def test_concurrent_submissions_with_duplicates_leave_no_orphans(
@@ -183,9 +238,9 @@ async def test_record_build_is_refused_unless_the_job_is_running(
     await store.submit_build(submission())
     if ended_by == "cancel":
         await store.claim(JobId("job-1"))
-        await store.cancel(JobId("job-1"))
+        await store.cancel(JobId("job-1"), OWNER)
     assert not await store.record_build(manifest_for("build-1"), Path("/x/app.apk"))
-    build = await store.get_build(BuildId("build-1"))
+    build = await store.get_build(BuildId("build-1"), OWNER)
     assert (build.manifest, build.apk_path) == (None, None)
 
 
@@ -195,7 +250,7 @@ async def test_duplicate_job_id_is_not_reported_as_a_duplicate_build(store: JobS
         await store.submit_build(submission(1, build="other-build"))
     assert err.value.details["job_id"] == "job-1"
     with pytest.raises(BuildNotFoundError):
-        await store.get_build(BuildId("other-build"))
+        await store.get_build(BuildId("other-build"), OWNER)
 
 
 async def test_finish_refuses_a_non_terminal_state(store: JobStore) -> None:
@@ -204,4 +259,4 @@ async def test_finish_refuses_a_non_terminal_state(store: JobStore) -> None:
     with pytest.raises(InvalidJobTransitionError) as err:
         await store.finish(JobId("job-1"), JobState.QUEUED)
     assert err.value.details["state"] == "queued"
-    assert (await store.get_job(JobId("job-1"))).state is JobState.RUNNING
+    assert (await store.get_job(JobId("job-1"), OWNER)).state is JobState.RUNNING

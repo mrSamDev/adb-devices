@@ -24,7 +24,7 @@ from devicefarm.jobs.runner import (
     JobRunner,
     RunnerSettings,
 )
-from devicefarm.jobs.store import BuildIdTakenError, JobStore
+from devicefarm.jobs.store import BuildIdTakenError, JobNotFoundError, JobStore
 from devicefarm.testing.fakes import FakeBuildProvider, FakeClock
 from tests.integration.test_build_providers import settings_for
 
@@ -137,8 +137,8 @@ async def test_successful_build_is_published_and_recorded(
     async with runner.running():
         job_id, build_id = await runner.submit_build(job_request(tmp_path), "alice")
         await runner.join()
-    assert (await store.get_job(job_id)).state is JobState.SUCCEEDED
-    build = await store.get_build(build_id)
+    assert (await store.get_job(job_id, "alice")).state is JobState.SUCCEEDED
+    build = await store.get_build(build_id, "alice")
     assert build.manifest is not None
     assert build.manifest.commit_sha == SHA
     assert build.apk_path == tmp_path / "published" / "store" / build_id / "app.apk"
@@ -164,7 +164,7 @@ async def test_provider_errors_map_to_job_states(
     async with runner.running():
         job_id, _ = await runner.submit_build(job_request(tmp_path), "alice")
         await runner.join()
-    job = await store.get_job(job_id)
+    job = await store.get_job(job_id, "alice")
     assert (job.state, job.error_code) == outcome
 
 
@@ -176,7 +176,7 @@ async def test_error_message_is_redacted_before_it_is_stored(
     async with runner.running():
         job_id, _ = await runner.submit_build(job_request(tmp_path), "alice")
         await runner.join()
-    job = await store.get_job(job_id)
+    job = await store.get_job(job_id, "alice")
     assert job.error_message is not None
     assert "hunter2hunter2" not in job.error_message
     assert "gradle said" in job.error_message
@@ -191,7 +191,7 @@ async def test_unexpected_error_fails_the_job_and_the_worker_survives(
         second, _ = await runner.submit_build(job_request(tmp_path), "alice")
         await runner.join()
     for job_id in (first, second):
-        job = await store.get_job(job_id)
+        job = await store.get_job(job_id, "alice")
         assert (job.state, job.error_code) == (JobState.FAILED, "internal_error")
         assert job.error_message is not None
         assert "boom" not in job.error_message
@@ -204,7 +204,7 @@ async def test_unknown_framework_is_refused_before_anything_is_stored(
     with pytest.raises(ConfigInvalid, match="flutter"):
         await runner.submit_build(job_request(tmp_path, Framework.FLUTTER), "alice")
     with pytest.raises(Exception, match="no job"):
-        await store.get_job(JobId("job-1"))
+        await store.get_job(JobId("job-1"), "alice")
 
 
 async def test_workers_are_bounded(make_runner: Factory, tmp_path: Path) -> None:
@@ -232,7 +232,7 @@ async def test_queue_is_bounded_and_refusal_stores_nothing(
         await runner.submit_build(job_request(tmp_path), "alice")
     assert err.value.details["max_queued"] == 2
     with pytest.raises(Exception, match="no job"):
-        await store.get_job(JobId("job-3"))
+        await store.get_job(JobId("job-3"), "alice")
 
 
 async def test_concurrent_submissions_never_exceed_the_queue(
@@ -268,11 +268,11 @@ async def test_cancelling_a_queued_job_means_it_never_runs(
         first, _ = await runner.submit_build(job_request(tmp_path), "alice")
         second, _ = await runner.submit_build(job_request(tmp_path), "alice")
         await gate.started.get()
-        await runner.cancel(second)
+        await runner.cancel(second, "alice")
         gate.release.set()
         await runner.join()
-    assert (await store.get_job(second)).state is JobState.CANCELLED
-    assert (await store.get_job(first)).state is JobState.FAILED
+    assert (await store.get_job(second, "alice")).state is JobState.CANCELLED
+    assert (await store.get_job(first, "alice")).state is JobState.FAILED
     assert gate.started.empty()
 
 
@@ -285,14 +285,14 @@ async def test_cancelling_a_running_job_cancels_its_build_and_frees_the_worker(
         first, _ = await runner.submit_build(job_request(tmp_path), "alice")
         second, _ = await runner.submit_build(job_request(tmp_path), "alice")
         await gate.started.get()
-        await runner.cancel(first)
+        await runner.cancel(first, "alice")
         assert gate.active == 0
         await gate.started.get()
-        await runner.cancel(second)
+        await runner.cancel(second, "alice")
         await runner.join()
-    assert (await store.get_job(first)).state is JobState.CANCELLED
-    assert (await store.get_job(second)).state is JobState.CANCELLED
-    assert (await store.get_job(first)).error_code is None
+    assert (await store.get_job(first, "alice")).state is JobState.CANCELLED
+    assert (await store.get_job(second, "alice")).state is JobState.CANCELLED
+    assert (await store.get_job(first, "alice")).error_code is None
 
 
 async def test_cancel_during_container_build_removes_the_container_and_frees_the_job(
@@ -319,12 +319,12 @@ async def test_cancel_during_container_build_removes_the_container_and_frees_the
         assert sorted(p.name for p in (tmp_path / "containers").iterdir()) == [
             "devicefarm-build-build-1"
         ]
-        await runner.cancel(first)
+        await runner.cancel(first, "alice")
         assert list((tmp_path / "containers").iterdir()) == []
         second, _ = await runner.submit_build(job_request(tmp_path), "alice")
         await runner.join()
-    assert (await store.get_job(first)).state is JobState.CANCELLED
-    assert (await store.get_job(second)).state is JobState.SUCCEEDED
+    assert (await store.get_job(first, "alice")).state is JobState.CANCELLED
+    assert (await store.get_job(second, "alice")).state is JobState.SUCCEEDED
 
 
 async def test_shutdown_during_a_build_ends_the_job_as_interrupted(
@@ -335,20 +335,80 @@ async def test_shutdown_during_a_build_ends_the_job_as_interrupted(
     async with runner.running():
         job_id, _ = await runner.submit_build(job_request(tmp_path), "alice")
         await gate.started.get()
-    job = await store.get_job(job_id)
+    job = await store.get_job(job_id, "alice")
     assert (job.state, job.error_code) == (JobState.FAILED, "job_interrupted")
     assert gate.active == 0
 
 
-async def test_jobs_left_over_from_a_previous_run_are_failed_on_start(
+async def test_queued_job_from_a_previous_run_is_requeued_and_built_for_its_owner(
     make_runner: Factory, store: JobStore, tmp_path: Path
 ) -> None:
-    first = make_runner()
-    job_id, _ = await first.submit_build(job_request(tmp_path), "alice")
+    job_id, build_id = await make_runner().submit_build(job_request(tmp_path), "alice")
+    second = make_runner()
+    async with second.running():
+        await second.join()
+    job = await store.get_job(job_id, "alice")
+    assert job.state is JobState.SUCCEEDED
+    assert (await store.get_build(build_id, "alice")).manifest is not None
+    assert second._active_for("alice") == 0
+
+
+async def test_requeued_job_counts_against_its_owners_limit(
+    make_runner: Factory, tmp_path: Path
+) -> None:
+    await make_runner().submit_build(job_request(tmp_path), "alice")
+    gate = GatedProvider()
+    second = make_runner({Framework.PREBUILT: gate}, per_caller=1)
+    async with second.running():
+        with pytest.raises(CallerJobLimitError):
+            await second.submit_build(job_request(tmp_path), "alice")
+        gate.release.set()
+
+
+async def test_job_running_when_the_farm_died_is_failed_on_start(
+    make_runner: Factory, store: JobStore, tmp_path: Path
+) -> None:
+    job_id, _ = await make_runner().submit_build(job_request(tmp_path), "alice")
+    assert await store.claim(job_id)
     async with make_runner().running():
         pass
-    job = await store.get_job(job_id)
+    job = await store.get_job(job_id, "alice")
     assert (job.state, job.error_code) == (JobState.FAILED, "job_interrupted")
+
+
+async def test_legacy_unowned_and_unreadable_jobs_are_failed_not_run(
+    make_runner: Factory, store: JobStore, conn: aiosqlite.Connection, tmp_path: Path
+) -> None:
+    first = make_runner()
+    legacy, _ = await first.submit_build(job_request(tmp_path), "alice")
+    await conn.execute("UPDATE jobs SET owner = '~unowned' WHERE id = ?", (legacy,))
+    broken, _ = await first.submit_build(job_request(tmp_path), "alice")
+    await conn.execute(
+        "UPDATE jobs SET payload_json = '{\"framework\": 7}' WHERE id = ?", (broken,)
+    )
+    await conn.commit()
+    runner = make_runner()
+    async with runner.running():
+        await runner.join()
+    assert (await store.get_job(broken, "alice")).error_code == "job_interrupted"
+    async with conn.execute("SELECT state, error_code FROM jobs WHERE id = ?", (legacy,)) as cur:
+        assert await cur.fetchall() == [("failed", "job_interrupted")]
+    assert not (tmp_path / "outputs" / "build-1").exists()
+    assert not (tmp_path / "outputs" / "build-2").exists()
+
+
+async def test_cancel_by_another_caller_leaves_the_job_running(
+    make_runner: Factory, store: JobStore, tmp_path: Path
+) -> None:
+    gate = GatedProvider()
+    runner = make_runner({Framework.PREBUILT: gate})
+    async with runner.running():
+        job_id, _ = await runner.submit_build(job_request(tmp_path), "alice")
+        await gate.started.get()
+        with pytest.raises(JobNotFoundError):
+            await runner.cancel(job_id, "bob")
+        assert (await store.get_job(job_id, "alice")).state is JobState.RUNNING
+        gate.release.set()
 
 
 async def test_one_caller_cannot_use_the_whole_queue(make_runner: Factory, tmp_path: Path) -> None:
@@ -359,7 +419,7 @@ async def test_one_caller_cannot_use_the_whole_queue(make_runner: Factory, tmp_p
         await runner.submit_build(job_request(tmp_path), "alice")
     assert err.value.details["max_active_per_caller"] == 2
     await runner.submit_build(job_request(tmp_path), "bob")
-    await runner.cancel(first)
+    await runner.cancel(first, "alice")
     await runner.submit_build(job_request(tmp_path), "alice")
 
 
@@ -389,7 +449,7 @@ class CancelBeforeRecord(JobStore):
     """Lets a cancel win the state transition between publish and record."""
 
     async def record_build(self, manifest: BuildManifest, apk_path: Path) -> bool:
-        await self.cancel(JobId("job-1"))
+        await self.cancel(JobId("job-1"), "alice")
         return await super().record_build(manifest, apk_path)
 
 
@@ -404,8 +464,8 @@ async def test_cancel_between_publish_and_record_leaves_no_stored_build(
     async with runner.running():
         await runner.submit_build(job_request(tmp_path), "alice")
         await runner.join()
-    assert (await store.get_job(JobId("job-1"))).state is JobState.CANCELLED
-    build = await store.get_build(BuildId("build-1"))
+    assert (await store.get_job(JobId("job-1"), "alice")).state is JobState.CANCELLED
+    build = await store.get_build(BuildId("build-1"), "alice")
     assert (build.manifest, build.apk_path) == (None, None)
     assert not (tmp_path / "published" / "store" / "build-1").exists()
 
@@ -431,10 +491,10 @@ async def test_cancel_during_publish_removes_what_publish_stored(
         job_id, build_id = await runner.submit_build(job_request(tmp_path), "alice")
         await gated.entered.wait()
         async with asyncio.TaskGroup() as group:
-            group.create_task(runner.cancel(job_id))
+            group.create_task(runner.cancel(job_id, "alice"))
             gated.proceed.set()
         await runner.join()
-    assert (await store.get_job(job_id)).state is JobState.CANCELLED
+    assert (await store.get_job(job_id, "alice")).state is JobState.CANCELLED
     assert not (tmp_path / "published" / "store" / build_id).exists()
 
 
@@ -453,7 +513,7 @@ async def test_host_paths_never_reach_the_stored_error(
     async with runner.running():
         job_id, _ = await runner.submit_build(job_request(tmp_path), "alice")
         await runner.join()
-    job = await store.get_job(job_id)
+    job = await store.get_job(job_id, "alice")
     assert job.error_code == failure.code
     assert job.error_message is not None
     assert "/srv" not in job.error_message
