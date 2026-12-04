@@ -18,6 +18,12 @@ class _Body(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
 
+class HealthResponse(_Body):
+    """Liveness only; readiness (ADB, DB) is `/ready`, a later WP."""
+
+    status: Literal["ok"]
+
+
 class ReadyResponse(_Body):
     """Dependencies the farm needs are reachable."""
 

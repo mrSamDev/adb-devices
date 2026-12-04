@@ -14,6 +14,7 @@ from devicefarm.api.errors import ErrorResponse
 from devicefarm.api.schemas import (
     BuildResponse,
     BuildSubmitRequest,
+    HealthResponse,
     JobAccepted,
     ReadyResponse,
     ReleaseResponse,
@@ -25,7 +26,6 @@ from devicefarm.api.sessions import (
     SessionRecord,
     owned_session,
 )
-from devicefarm.app import HealthResponse
 from devicefarm.build.files import MAX_LOG_BYTES, read_regular
 from devicefarm.contracts.errors import ArtifactNotFound, DeviceFarmError
 from devicefarm.contracts.ids import ArtifactId, BuildId, JobId, SessionId
