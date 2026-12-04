@@ -78,3 +78,21 @@ def test_group_writable_ancestor_is_rejected(tmp_path: Path) -> None:
     with pytest.raises(ConfigInvalid) as err:
         require_private_root(root, os.geteuid())
     assert err.value.details["directory"] == str(parent)
+
+
+def test_sticky_world_writable_root_itself_is_rejected(tmp_path: Path) -> None:
+    root = tmp_path / "root"
+    root.mkdir()
+    root.chmod(0o1777)
+    with pytest.raises(ConfigInvalid) as err:
+        require_private_root(root, os.geteuid())
+    assert err.value.details["directory"] == str(root)
+
+
+def test_sticky_world_writable_ancestor_is_allowed(tmp_path: Path) -> None:
+    parent = tmp_path / "parent"
+    root = parent / "root"
+    root.mkdir(parents=True)
+    root.chmod(0o700)
+    parent.chmod(0o1777)
+    require_private_root(root, os.geteuid())

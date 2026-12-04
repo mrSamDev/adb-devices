@@ -8,6 +8,7 @@ could have swapped.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 from collections.abc import Iterable
@@ -17,7 +18,9 @@ from typing import Final
 from devicefarm.contracts.errors import BuildFailed
 
 _CHUNK: Final = 1024 * 1024
-_READ_FLAGS: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+# O_NONBLOCK so opening a FIFO planted as a source file returns at once instead of
+# blocking a worker thread; fstat then rejects it as not a regular file.
+_READ_FLAGS: Final = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 
 
 def _open_regular(path: Path, max_bytes: int, dir_fd: int | None = None) -> int:
@@ -29,10 +32,10 @@ def _open_regular(path: Path, max_bytes: int, dir_fd: int | None = None) -> int:
             {"path": str(path)},
         ) from err
     info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > max_bytes:
         os.close(fd)
         raise BuildFailed(
-            f"{path} is not a regular file of at most {max_bytes} bytes",
+            f"{path} is not a single-link regular file of at most {max_bytes} bytes",
             {"path": str(path), "size": info.st_size},
         )
     return fd
@@ -51,16 +54,19 @@ def read_regular(path: Path, max_bytes: int) -> bytes:
 
 def copy_regular(
     source: Path, target: Path, max_bytes: int, source_root: Path | None = None
-) -> None:
+) -> str:
     """Copy a regular file into a new file, never following symlinks on either side.
 
     When `source_root` is given, `source` (which must be under it) is opened one path
     component at a time with `O_NOFOLLOW`, so no directory along the way can be a
-    symlink either.
+    symlink either. A partly written `target` is removed on failure.
+
+    Returns:
+        The hex SHA-256 of the bytes copied, so the checksum belongs to this exact read.
 
     Raises:
-        BuildFailed: The source is a symlink, not a regular file, or over `max_bytes`;
-            or `target` already exists.
+        BuildFailed: The source is a symlink, FIFO, hardlinked, not regular or over
+            `max_bytes`; or `target` already exists.
     """
     fd = (
         _open_regular(source, max_bytes)
@@ -76,9 +82,16 @@ def copy_regular(
         raise BuildFailed(
             f"cannot create {target}; remove it first", {"path": str(target)}
         ) from err
-    with os.fdopen(fd, "rb") as src, os.fdopen(out_fd, "wb") as dst:
-        while block := src.read(_CHUNK):
-            dst.write(block)
+    digest = hashlib.sha256()
+    try:
+        with os.fdopen(fd, "rb") as src, os.fdopen(out_fd, "wb") as dst:
+            while block := src.read(_CHUNK):
+                digest.update(block)
+                dst.write(block)
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
+    return digest.hexdigest()
 
 
 def _open_beneath(root: Path, path: Path, max_bytes: int) -> int:

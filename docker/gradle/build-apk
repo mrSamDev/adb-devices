@@ -15,8 +15,11 @@ cd "/work${project_dir#/src}"
 export HOME=/tmp/home GRADLE_USER_HOME=/tmp/gradle-home
 mkdir -p "$HOME"
 if [ -n "${HTTPS_PROXY:-}" ]; then
+  # The farm only passes http(s)://host:port, so the port is always present.
   proxy="${HTTPS_PROXY#*://}"
-  GRADLE_OPTS="-Dhttps.proxyHost=${proxy%%:*} -Dhttps.proxyPort=${proxy##*:}"
+  host="${proxy%%:*}"
+  port="${proxy##*:}"
+  GRADLE_OPTS="-Dhttp.proxyHost=$host -Dhttp.proxyPort=$port -Dhttps.proxyHost=$host -Dhttps.proxyPort=$port"
   export GRADLE_OPTS
 fi
 ./gradlew --no-daemon --console=plain assembleDebug

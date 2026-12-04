@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from devicefarm.build.docker import (
     ContainerSpec,
     Mount,
     docker_create_argv,
+    require_internal_network,
     run_container,
     validate_image,
     validate_network,
@@ -39,6 +41,11 @@ def make_spec(tmp_path: Path, timeout_seconds: int = 30, build_id: str = "b-1") 
         network="none",
         timeout_seconds=timeout_seconds,
     )
+
+
+def live_containers(tmp_path: Path) -> list[str]:
+    """Containers the fake daemon still holds: the observable end state."""
+    return sorted(p.name for p in (tmp_path / "containers").glob("*"))
 
 
 def calls(tmp_path: Path) -> list[list[str]]:
@@ -75,9 +82,14 @@ def test_build_id_unusable_as_container_name_is_rejected(tmp_path: Path, build_i
 
 @pytest.mark.parametrize("memory", ["4", "4gb", "-1g", "0g", "4g --privileged"])
 def test_bad_memory_limit_is_rejected(tmp_path: Path, memory: str) -> None:
-    spec = make_spec(tmp_path)
     with pytest.raises(ConfigInvalid):
-        docker_create_argv("docker", replace(spec, limits=ContainerLimits(1, memory, 1)))
+        ContainerLimits(1, memory, 1)
+
+
+@pytest.mark.parametrize(("cpus", "pids"), [(0, 1), (-1, 1), (65, 1), (1, 0), (1, -5), (1, 99999)])
+def test_non_positive_or_huge_cpu_and_pid_limits_are_rejected(cpus: float, pids: int) -> None:
+    with pytest.raises(ConfigInvalid):
+        ContainerLimits(cpus, "1g", pids)
 
 
 @pytest.mark.parametrize("network", ["", "bridge", "host", "container:other", "a b", "-x"])
@@ -99,6 +111,8 @@ def test_proxy_becomes_environment_and_bad_proxy_is_rejected(tmp_path: Path) -> 
     assert "--env=HTTPS_PROXY=http://proxy:3128" in argv
     with pytest.raises(ConfigInvalid):
         docker_create_argv("docker", replace(spec, https_proxy="http://x --privileged"))
+    with pytest.raises(ConfigInvalid):
+        docker_create_argv("docker", replace(spec, https_proxy="http://proxy"))
 
 
 @pytest.mark.parametrize("image", ["gradle:8", "x@sha256:abc", "x@sha256:" + "A" * 64, " "])
@@ -113,49 +127,98 @@ def test_root_or_non_numeric_user_is_rejected(user: str) -> None:
         validate_user(user)
 
 
-async def test_successful_run_returns_output_and_always_removes_container(
+async def test_successful_run_returns_output_and_leaves_no_container(
     tmp_path: Path, fake_docker: Path
 ) -> None:
     result = await run_container(str(fake_docker), make_spec(tmp_path))
     assert result.returncode == 0
     assert b"BUILD SUCCESSFUL" in result.output
     assert (tmp_path / "out" / "app.apk").read_bytes() == b"PK-fake-apk"
-    verbs = [c[0] for c in calls(tmp_path)]
-    assert verbs == ["create", "start", "rm"]
-    assert calls(tmp_path)[-1] == ["rm", "-f", "devicefarm-build-b-1"]
+    assert live_containers(tmp_path) == []
 
 
-async def test_timeout_removes_the_container_by_name(
+async def test_timeout_raises_build_timeout_and_leaves_no_container(
     tmp_path: Path, fake_docker: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("FAKE_DOCKER_MODE", "hang")
     with pytest.raises(BuildTimeout) as err:
         await run_container(str(fake_docker), make_spec(tmp_path, timeout_seconds=1))
     assert err.value.details["build_id"] == "b-1"
-    assert [c[0] for c in calls(tmp_path)] == ["create", "start", "rm"]
-    assert calls(tmp_path)[-1] == ["rm", "-f", "devicefarm-build-b-1"]
+    assert live_containers(tmp_path) == []
 
 
-async def test_cancellation_removes_the_container_after_it_started(
+async def test_cancellation_leaves_no_container(
     tmp_path: Path, fake_docker: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("FAKE_DOCKER_MODE", "hang")
     started = tmp_path / "started"
+    os.mkfifo(started)
+    monkeypatch.setenv("FAKE_DOCKER_MODE", "hang")
     monkeypatch.setenv("FAKE_DOCKER_STARTED", str(started))
     task = asyncio.create_task(run_container(str(fake_docker), make_spec(tmp_path)))
-    async with asyncio.timeout(10):
-        while not started.exists():  # noqa: ASYNC110  # polling a file written by a child process
-            await asyncio.sleep(0.01)
+    # Blocks in a worker thread until the fake container's `start` writes to the FIFO,
+    # so the cancel provably lands while the container is running.
+    assert await asyncio.to_thread(started.read_text) == "up"
+    assert live_containers(tmp_path) == ["devicefarm-build-b-1"]
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert [c[0] for c in calls(tmp_path)] == ["create", "start", "rm"]
+    assert live_containers(tmp_path) == []
 
 
-async def test_create_failure_is_build_failed_and_still_cleans_up(
+async def test_create_failure_is_build_failed(
     tmp_path: Path, fake_docker: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("FAKE_DOCKER_CREATE", "fail")
-    with pytest.raises(BuildFailed):
+    with pytest.raises(BuildFailed) as err:
         await run_container(str(fake_docker), make_spec(tmp_path))
-    assert [c[0] for c in calls(tmp_path)] == ["create", "rm"]
+    assert err.value.details["exit_code"] == 125
+    assert live_containers(tmp_path) == []
+
+
+async def test_create_timeout_is_a_farm_error_not_a_process_error(
+    tmp_path: Path, fake_docker: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_DOCKER_CREATE", "hang")
+    monkeypatch.setattr("devicefarm.build.docker._CREATE_TIMEOUT_SECONDS", 1)
+    with pytest.raises(BuildFailed, match="create timed out"):
+        await run_container(str(fake_docker), make_spec(tmp_path))
+
+
+@pytest.mark.parametrize("rm_mode", ["fail", "hang"])
+async def test_failed_removal_after_a_good_run_fails_the_build(
+    tmp_path: Path, fake_docker: Path, monkeypatch: pytest.MonkeyPatch, rm_mode: str
+) -> None:
+    monkeypatch.setenv("FAKE_DOCKER_RM", rm_mode)
+    monkeypatch.setattr("devicefarm.build.docker._REMOVE_TIMEOUT_SECONDS", 1)
+    with pytest.raises(BuildFailed) as err:
+        await run_container(str(fake_docker), make_spec(tmp_path))
+    assert err.value.details["container"] == "devicefarm-build-b-1"
+
+
+async def test_failed_removal_does_not_hide_the_build_timeout(
+    tmp_path: Path, fake_docker: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_DOCKER_MODE", "hang")
+    monkeypatch.setenv("FAKE_DOCKER_RM", "hang")
+    monkeypatch.setattr("devicefarm.build.docker._REMOVE_TIMEOUT_SECONDS", 1)
+    with pytest.raises(BuildTimeout):
+        await run_container(str(fake_docker), make_spec(tmp_path, timeout_seconds=1))
+
+
+@pytest.mark.parametrize(
+    ("fake_state", "accepted"), [("true", True), ("false", False), ("missing", False)]
+)
+async def test_only_an_internal_network_is_accepted(
+    tmp_path: Path,
+    fake_docker: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_state: str,
+    accepted: bool,
+) -> None:
+    monkeypatch.setenv("FAKE_DOCKER_NETWORK", fake_state)
+    if accepted:
+        await require_internal_network(str(fake_docker), "df-internal")
+        return
+    with pytest.raises(ConfigInvalid) as err:
+        await require_internal_network(str(fake_docker), "df-internal")
+    assert err.value.details["network"] == "df-internal"

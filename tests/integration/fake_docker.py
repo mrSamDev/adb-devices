@@ -13,11 +13,30 @@ argv = sys.argv[1:]
 with LOG.open("a") as log:
     log.write(json.dumps(argv) + "\n")
 verb = argv[0]
-if verb == "rm":
+if verb == "network":
+    internal = os.environ.get("FAKE_DOCKER_NETWORK", "true")
+    if internal == "missing":
+        sys.stderr.write("Error: No such network\n")
+        sys.exit(1)
+    sys.stdout.write(internal + "\n")
     sys.exit(0)
+if verb == "rm":
+    rm_mode = os.environ.get("FAKE_DOCKER_RM", "ok")
+    if rm_mode == "hang":
+        threading.Event().wait()
+    if rm_mode == "fail":
+        sys.stderr.write("daemon error\n")
+        sys.exit(1)
+    if (STATE / argv[-1]).exists():
+        (STATE / argv[-1]).unlink()
+        sys.exit(0)
+    sys.stderr.write("Error: No such container: " + argv[-1] + "\n")
+    sys.exit(1)
 if verb == "create":
     if os.environ.get("FAKE_DOCKER_CREATE") == "fail":
         sys.exit(125)
+    if os.environ.get("FAKE_DOCKER_CREATE") == "hang":
+        threading.Event().wait()
     name = next(a for a in argv if a.startswith("--name=")).removeprefix("--name=")
     (STATE / name).write_text(json.dumps(argv))
     sys.exit(0)
@@ -39,7 +58,8 @@ if command[:1] == ["aapt2"]:
 
 mode = os.environ["FAKE_DOCKER_MODE"]
 if "FAKE_DOCKER_STARTED" in os.environ:
-    Path(os.environ["FAKE_DOCKER_STARTED"]).write_text("up")
+    with Path(os.environ["FAKE_DOCKER_STARTED"]).open("w") as signal_pipe:  # a FIFO
+        signal_pipe.write("up")
 if mode == "hang":
     threading.Event().wait()
 if mode == "fail":
@@ -58,7 +78,9 @@ else:
 if plant == "toolchain_symlink":
     Path(out, "toolchain.txt").symlink_to(target)
 else:
-    Path(out, "toolchain.txt").write_text("gradle=8.9\njdk=17.0.12\n")
+    Path(out, "toolchain.txt").write_text(
+        os.environ.get("FAKE_DOCKER_TOOLCHAIN", "gradle=8.9\njdk=17.0.12\n")
+    )
 if plant == "extra_file":
     Path(out, "extra").write_text("x")
 sys.stdout.write("BUILD SUCCESSFUL\n")

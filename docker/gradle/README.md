@@ -19,12 +19,14 @@ egress allowlist once per host. The farm does not create any of this.
    `services.gradle.org`, `repo.maven.apache.org`, `dl.google.com`,
    `maven.google.com`, `plugins.gradle.org`. Everything else is denied.
 3. Configure the farm with `gradle_network="devicefarm-build"` and
-   `https_proxy="http://<proxy-container-name>:<port>"`. The farm passes the proxy as
-   `HTTPS_PROXY`, and `build-apk` turns it into `-Dhttps.proxyHost/-Dhttps.proxyPort`
-   in `GRADLE_OPTS`.
+   `https_proxy="http://<proxy-container-name>:<port>"` (the port is required). The farm
+   passes the proxy as `HTTPS_PROXY`, and `build-apk` turns it into both `http.*` and
+   `https.*` proxy host/port properties in `GRADLE_OPTS`.
 4. Pin the image by digest (`name@sha256:...`); the farm refuses tags.
 
-`bridge`, `host` and `container:*` are rejected as network names.
+`bridge`, `host` and `container:*` are rejected as network names. Before each Gradle
+build the farm runs `docker network inspect` and refuses a network whose `Internal`
+flag is not `true`.
 
 ## Status
 

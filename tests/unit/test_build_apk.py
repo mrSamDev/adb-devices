@@ -1,4 +1,3 @@
-import hashlib
 from pathlib import Path
 
 import pytest
@@ -6,7 +5,6 @@ import pytest
 from devicefarm.build.apk import (
     ApkIdentity,
     parse_badging,
-    sha256_file,
 )
 from devicefarm.contracts.errors import BuildFailed
 
@@ -34,12 +32,6 @@ def test_invalid_output_raises_build_failed(fixture: str) -> None:
 def test_non_numeric_version_code_is_rejected() -> None:
     with pytest.raises(BuildFailed):
         parse_badging("package: name='a.b' versionCode='x'\n")
-
-
-async def test_sha256_matches_hashlib(tmp_path: Path) -> None:
-    apk = tmp_path / "app.apk"
-    apk.write_bytes(b"x" * 3_000_000)
-    assert await sha256_file(apk) == hashlib.sha256(b"x" * 3_000_000).hexdigest()
 
 
 def test_version_name_from_untrusted_apk_is_capped() -> None:

@@ -21,7 +21,10 @@ class ProcessTimeout(Exception):  # noqa: N818  # internal signal, converted to 
 
 @dataclass(frozen=True, slots=True)
 class ProcessResult:
-    """Exit status and the tail-bounded combined stdout/stderr of a finished process."""
+    """Exit status and combined stdout/stderr of a finished process.
+
+    The output keeps its first `max_output_bytes`, not the tail.
+    """
 
     returncode: int
     output: bytes

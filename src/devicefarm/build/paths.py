@@ -67,27 +67,29 @@ def validate_build_id(build_id: BuildId) -> None:
 
 
 def require_private_root(path: Path, owner_uid: int) -> None:
-    """Require `path` to be owned by `owner_uid` and no ancestor to be writable by others.
+    """Require `path` to be private to `owner_uid` and its ancestors not to be swappable.
 
-    A directory that another local user can write to lets them swap a path component
-    between our check and our use. Sticky world-writable ancestors such as `/tmp` pass
-    because the sticky bit stops other users renaming our entries.
+    The root itself must not be group/other-writable at all, sticky or not. Ancestors
+    may be sticky world-writable (`/tmp`), because the sticky bit stops other users
+    renaming our entries there; any other group/other-writable ancestor would let them
+    replace a path component between our check and our use.
 
     Raises:
-        ConfigInvalid: `path` is not owned by `owner_uid`, or it or an ancestor is
-            group/other-writable (and not sticky) or owned by another non-root user.
+        ConfigInvalid: `path` is not owned by `owner_uid` or is writable by others, or an
+            ancestor is writable by others (and not sticky) or owned by another non-root
+            user.
     """
     resolved = path.resolve()
-    own = resolved.stat()
-    if own.st_uid != owner_uid:
+    if resolved.stat().st_uid != owner_uid:
         raise ConfigInvalid(
             f"{resolved} must be owned by the farm user (uid {owner_uid}); chown it",
-            {"path": str(resolved)},
+            {"path": str(resolved), "directory": str(resolved)},
         )
     for directory in (resolved, *resolved.parents):
         info = directory.stat()
         writable_by_others = info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-        if writable_by_others and not info.st_mode & stat.S_ISVTX:
+        exempt = directory != resolved and info.st_mode & stat.S_ISVTX
+        if writable_by_others and not exempt:
             raise ConfigInvalid(
                 f"{directory} is group/other-writable; run chmod go-w on it",
                 {"path": str(resolved), "directory": str(directory)},

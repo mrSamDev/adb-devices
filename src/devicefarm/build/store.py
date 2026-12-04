@@ -7,9 +7,8 @@ import shutil
 import stat
 from pathlib import Path
 
-from devicefarm.build.apk import sha256_file_blocking
 from devicefarm.build.files import copy_regular
-from devicefarm.build.paths import resolve_within, validate_build_id
+from devicefarm.build.paths import require_private_root, resolve_within, validate_build_id
 from devicefarm.contracts.errors import BuildFailed
 from devicefarm.contracts.ids import BuildId
 from devicefarm.contracts.models import BuildManifest, BuildOutput
@@ -20,8 +19,8 @@ _READ_ONLY_FILE = stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH
 _READ_ONLY_DIR = _READ_ONLY_FILE | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
 
 
-def _verify_checksum(apk: Path, manifest: BuildManifest) -> None:
-    if sha256_file_blocking(apk) != manifest.apk_sha256:
+def _verify_checksum(copied_sha256: str, manifest: BuildManifest) -> None:
+    if copied_sha256 != manifest.apk_sha256:
         raise BuildFailed(
             "APK changed between validation and storage; rebuild",
             {"build_id": manifest.build_id},
@@ -32,12 +31,19 @@ class BuildStore:
     """Stores each build under `<root>/<build_id>/` and never changes it afterwards.
 
     Args:
-        root: Storage directory. Must live outside every git worktree; the caller owns
-            that guarantee because only it knows where worktrees are.
+        root: Storage directory, created 0700 if missing. Must live outside every git
+            worktree; the caller owns that guarantee because only it knows where
+            worktrees are.
+        owner_uid: The farm user; the root and its ancestors must be private to it.
+
+    Raises:
+        ConfigInvalid: The root is not private to `owner_uid`.
     """
 
-    def __init__(self, root: Path) -> None:
-        self._root = root
+    def __init__(self, root: Path, owner_uid: int) -> None:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        require_private_root(root, owner_uid)
+        self._root = root.resolve()
 
     async def publish(self, output: BuildOutput) -> BuildOutput:
         """Copy a finished build into the store, verify its checksum, and lock it.
@@ -67,10 +73,10 @@ class BuildStore:
         apk = target / "app.apk"
         log = target / "build.log"
         try:
-            copy_regular(output.apk_path, apk, MAX_APK_BYTES)
+            copied_sha256 = copy_regular(output.apk_path, apk, MAX_APK_BYTES)
             copy_regular(output.log_path, log, MAX_LOG_BYTES)
             (target / "manifest.json").write_text(manifest.model_dump_json(indent=2))
-            _verify_checksum(apk, manifest)
+            _verify_checksum(copied_sha256, manifest)
         except BaseException:
             shutil.rmtree(target)
             raise

@@ -33,7 +33,7 @@ def make_output(tmp_path: Path, build_id: str = "b1", sha: str | None = None) ->
 
 
 async def test_publish_copies_and_locks_files(tmp_path: Path) -> None:
-    store = BuildStore(tmp_path / "store")
+    store = BuildStore(tmp_path / "store", os.geteuid())
     stored = await store.publish(make_output(tmp_path))
     assert stored.apk_path == tmp_path / "store" / "b1" / "app.apk"
     assert stored.apk_path.read_bytes() == APK
@@ -43,7 +43,7 @@ async def test_publish_copies_and_locks_files(tmp_path: Path) -> None:
 
 
 async def test_stored_build_cannot_be_modified(tmp_path: Path) -> None:
-    store = BuildStore(tmp_path / "store")
+    store = BuildStore(tmp_path / "store", os.geteuid())
     stored = await store.publish(make_output(tmp_path))
     if os.geteuid() == 0:
         pytest.skip("root bypasses file permissions")
@@ -54,7 +54,7 @@ async def test_stored_build_cannot_be_modified(tmp_path: Path) -> None:
 
 
 async def test_publishing_same_build_id_twice_fails_and_keeps_original(tmp_path: Path) -> None:
-    store = BuildStore(tmp_path / "store")
+    store = BuildStore(tmp_path / "store", os.geteuid())
     stored = await store.publish(make_output(tmp_path))
     with pytest.raises(BuildFailed) as err:
         await store.publish(make_output(tmp_path))
@@ -63,7 +63,7 @@ async def test_publishing_same_build_id_twice_fails_and_keeps_original(tmp_path:
 
 
 async def test_checksum_mismatch_is_rejected_and_nothing_is_left(tmp_path: Path) -> None:
-    store = BuildStore(tmp_path / "store")
+    store = BuildStore(tmp_path / "store", os.geteuid())
     with pytest.raises(BuildFailed):
         await store.publish(make_output(tmp_path, sha="0" * 64))
     assert not (tmp_path / "store" / "b1").exists()
@@ -71,7 +71,7 @@ async def test_checksum_mismatch_is_rejected_and_nothing_is_left(tmp_path: Path)
 
 @pytest.mark.parametrize("build_id", ["../escape", "a/b", ".."])
 async def test_traversing_build_id_is_rejected(tmp_path: Path, build_id: str) -> None:
-    store = BuildStore(tmp_path / "store")
+    store = BuildStore(tmp_path / "store", os.geteuid())
     with pytest.raises(ConfigInvalid):
         await store.publish(make_output(tmp_path, build_id=build_id))
     with pytest.raises(ConfigInvalid):
@@ -79,7 +79,7 @@ async def test_traversing_build_id_is_rejected(tmp_path: Path, build_id: str) ->
 
 
 async def test_load_manifest_round_trips(tmp_path: Path) -> None:
-    store = BuildStore(tmp_path / "store")
+    store = BuildStore(tmp_path / "store", os.geteuid())
     output = make_output(tmp_path)
     await store.publish(output)
     assert await store.load_manifest(BuildId("b1")) == output.manifest
@@ -87,7 +87,7 @@ async def test_load_manifest_round_trips(tmp_path: Path) -> None:
 
 async def test_load_missing_manifest_raises(tmp_path: Path) -> None:
     with pytest.raises(BuildFailed):
-        await BuildStore(tmp_path / "store").load_manifest(BuildId("nope"))
+        await BuildStore(tmp_path / "store", os.geteuid()).load_manifest(BuildId("nope"))
 
 
 async def test_symlinked_log_is_not_copied_into_the_store(tmp_path: Path) -> None:
@@ -97,7 +97,7 @@ async def test_symlinked_log_is_not_copied_into_the_store(tmp_path: Path) -> Non
     output.log_path.unlink()
     output.log_path.symlink_to(secret)
     with pytest.raises(BuildFailed):
-        await BuildStore(tmp_path / "store").publish(output)
+        await BuildStore(tmp_path / "store", os.geteuid()).publish(output)
     assert not (tmp_path / "store" / "b1").exists()
 
 
@@ -105,5 +105,5 @@ async def test_failure_midway_leaves_no_partial_directory(tmp_path: Path) -> Non
     output = make_output(tmp_path)
     output.log_path.unlink()
     with pytest.raises(BuildFailed):
-        await BuildStore(tmp_path / "store").publish(output)
+        await BuildStore(tmp_path / "store", os.geteuid()).publish(output)
     assert not (tmp_path / "store" / "b1").exists()

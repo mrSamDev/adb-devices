@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio
-import hashlib
 import re
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Final
 
 from pydantic import TypeAdapter, ValidationError
@@ -54,17 +51,3 @@ def parse_badging(text: str) -> ApkIdentity:
         version_code=int(attrs["versionCode"]),
         version_name=attrs["versionName"][:_MAX_VERSION_NAME] if "versionName" in attrs else None,
     )
-
-
-def sha256_file_blocking(path: Path) -> str:
-    """Hex SHA-256 of `path`; for code already running in a worker thread."""
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        while block := stream.read(1024 * 1024):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-async def sha256_file(path: Path) -> str:
-    """Return the hex SHA-256 of `path`, hashed off the event loop."""
-    return await asyncio.to_thread(sha256_file_blocking, path)

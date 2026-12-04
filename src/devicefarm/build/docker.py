@@ -18,12 +18,14 @@ from devicefarm.contracts.ids import BuildId
 _MEMORY_PATTERN: Final = re.compile(r"^[1-9][0-9]*[mg]$")
 _NETWORK_PATTERN: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _FORBIDDEN_NETWORKS: Final = frozenset({"bridge", "host"})
-_PROXY_PATTERN: Final = re.compile(r"^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?$")
+_PROXY_PATTERN: Final = re.compile(r"^https?://[A-Za-z0-9.-]+:[0-9]{1,5}$")
 _IMAGE_PATTERN: Final = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 _USER_PATTERN: Final = re.compile(r"^[1-9][0-9]*:[1-9][0-9]*$")
 _CREATE_TIMEOUT_SECONDS: Final = 60
 _REMOVE_TIMEOUT_SECONDS: Final = 30
 MAX_LOG_BYTES: Final = 4 * 1024 * 1024
+MAX_CPUS: Final = 64
+MAX_PIDS: Final = 32768
 
 logger = structlog.get_logger()
 
@@ -35,6 +37,23 @@ class ContainerLimits:
     cpus: float
     memory: str
     pids: int
+
+    def __post_init__(self) -> None:
+        if not 0 < self.cpus <= MAX_CPUS:
+            raise ConfigInvalid(
+                f"cpus must be above 0 and at most {MAX_CPUS}",
+                {"field": "cpus", "value": self.cpus},
+            )
+        if not 0 < self.pids <= MAX_PIDS:
+            raise ConfigInvalid(
+                f"pids must be above 0 and at most {MAX_PIDS}",
+                {"field": "pids", "value": self.pids},
+            )
+        if not _MEMORY_PATTERN.fullmatch(self.memory):
+            raise ConfigInvalid(
+                "memory limit must look like 4g or 512m",
+                {"field": "memory", "value": self.memory[:50]},
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,11 +154,6 @@ def docker_create_argv(docker_bin: str, spec: ContainerSpec) -> list[str]:
     validate_build_id(spec.build_id)
     validate_network(spec.network)
     validate_user(spec.user)
-    if not _MEMORY_PATTERN.fullmatch(spec.limits.memory):
-        raise ConfigInvalid(
-            "memory limit must look like 4g or 512m",
-            {"field": "memory", "value": spec.limits.memory},
-        )
     environment: list[str] = []
     if spec.https_proxy is not None:
         if not _PROXY_PATTERN.fullmatch(spec.https_proxy):
@@ -176,40 +190,99 @@ async def run_container(docker_bin: str, spec: ContainerSpec) -> ProcessResult:
     """Create, start and attach to the container, then always remove it.
 
     Killing the `docker start` client does not stop the container, so cleanup is a
-    shielded `docker rm -f` by name, which also covers cancellation.
+    shielded `docker rm -f` by name, which also covers cancellation. If the run itself
+    failed, a failed removal is logged and the original error wins; if the run succeeded,
+    a failed removal fails the build because a container is still alive.
 
     Raises:
-        BuildFailed: The container could not be created.
+        BuildFailed: The container could not be created or could not be removed.
         BuildTimeout: `spec.timeout_seconds` elapsed; the container was removed.
     """
-    # TODO(WP-14): sweep containers labelled devicefarm.build left by a crashed farm.
+    # TODO(WP-14): sweep containers labelled devicefarm.build left by a crashed farm, and
+    # one left when cancellation lands while `docker create` is still in flight.
+    try:
+        result = await _create_and_start(docker_bin, spec)
+    except BaseException:
+        leftover = await asyncio.shield(_remove_container(docker_bin, spec))
+        if leftover is not None:
+            logger.warning(
+                "container_remove_failed", build_id=spec.build_id, container=spec.name, why=leftover
+            )
+        raise
+    leftover = await asyncio.shield(_remove_container(docker_bin, spec))
+    if leftover is not None:
+        raise BuildFailed(
+            f"container {spec.name} for build {spec.build_id} could not be removed ({leftover}); "
+            f"run `docker rm -f {spec.name}`",
+            {"build_id": spec.build_id, "container": spec.name},
+        )
+    return result
+
+
+async def _create_and_start(docker_bin: str, spec: ContainerSpec) -> ProcessResult:
     try:
         created = await run_process(
             docker_create_argv(docker_bin, spec), _CREATE_TIMEOUT_SECONDS, 64 * 1024
         )
-        if created.returncode != 0:
-            raise BuildFailed(
-                f"docker could not create the container for build {spec.build_id}",
-                {"build_id": spec.build_id, "exit_code": created.returncode},
-            )
-        try:
-            return await run_process(
-                [docker_bin, "start", "-a", spec.name], spec.timeout_seconds, MAX_LOG_BYTES
-            )
-        except ProcessTimeout as err:
-            raise BuildTimeout(
-                f"build {spec.build_id} exceeded {spec.timeout_seconds}s and its container "
-                "was removed",
-                {"build_id": spec.build_id, "timeout_seconds": spec.timeout_seconds},
-            ) from err
-    finally:
-        await asyncio.shield(_remove_container(docker_bin, spec))
-
-
-async def _remove_container(docker_bin: str, spec: ContainerSpec) -> None:
-    # A non-zero exit means the container is already gone, which is the goal. A hung
-    # docker daemon must not replace the real error, so only the timeout is logged.
+    except ProcessTimeout as err:
+        raise BuildFailed(
+            f"docker create timed out for build {spec.build_id}; check the docker daemon",
+            {"build_id": spec.build_id},
+        ) from err
+    if created.returncode != 0:
+        raise BuildFailed(
+            f"docker could not create the container for build {spec.build_id}",
+            {"build_id": spec.build_id, "exit_code": created.returncode},
+        )
     try:
-        await run_process([docker_bin, "rm", "-f", spec.name], _REMOVE_TIMEOUT_SECONDS, 64 * 1024)
+        return await run_process(
+            [docker_bin, "start", "-a", spec.name], spec.timeout_seconds, MAX_LOG_BYTES
+        )
+    except ProcessTimeout as err:
+        raise BuildTimeout(
+            f"build {spec.build_id} exceeded {spec.timeout_seconds}s and its container was removed",
+            {"build_id": spec.build_id, "timeout_seconds": spec.timeout_seconds},
+        ) from err
+
+
+async def _remove_container(docker_bin: str, spec: ContainerSpec) -> str | None:
+    """Return why the container may still exist, or None when it is gone."""
+    try:
+        removed = await run_process(
+            [docker_bin, "rm", "-f", spec.name], _REMOVE_TIMEOUT_SECONDS, 64 * 1024
+        )
     except ProcessTimeout:
-        logger.warning("container_remove_timed_out", build_id=spec.build_id, container=spec.name)
+        return "docker rm timed out"
+    # `docker rm -f` of a name that does not exist exits non-zero with this message;
+    # that is the goal state, not a failure. Wording unverified: needs hardware.
+    if removed.returncode != 0 and b"No such container" not in removed.output:
+        return f"docker rm exited {removed.returncode}"
+    return None
+
+
+async def require_internal_network(docker_bin: str, network: str) -> None:
+    """Require `network` to be a Docker network created with `--internal`.
+
+    A bridge network with outbound routes would defeat the egress allowlist.
+
+    Raises:
+        ConfigInvalid: The network does not exist, cannot be inspected, or is not internal.
+    """
+    validate_network(network)
+    try:
+        inspected = await run_process(
+            [docker_bin, "network", "inspect", "--format={{.Internal}}", network],
+            _CREATE_TIMEOUT_SECONDS,
+            4096,
+        )
+    except ProcessTimeout as err:
+        raise ConfigInvalid(
+            f"docker network inspect timed out for {network!r}; check the docker daemon",
+            {"field": "network", "network": network},
+        ) from err
+    if inspected.returncode != 0 or inspected.output.strip() != b"true":
+        raise ConfigInvalid(
+            f"docker network {network!r} must exist and be created with --internal; "
+            "see docker/gradle/README.md",
+            {"field": "network", "network": network},
+        )

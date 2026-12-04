@@ -1,5 +1,7 @@
 import hashlib
 import json
+import os
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -26,12 +28,13 @@ DIGEST = "example/gradle@sha256:" + "b" * 64
 
 
 def settings_for(tmp_path: Path, docker: str | None = None, **overrides: object) -> BuildSettings:
-    for name in ("worktrees", "outputs"):
+    for name in ("worktrees", "outputs", "logs"):
         (tmp_path / name).mkdir(exist_ok=True)
         (tmp_path / name).chmod(0o700)
     fields: dict[str, object] = {
         "worktree_root": tmp_path / "worktrees",
         "output_root": tmp_path / "outputs",
+        "log_root": tmp_path / "logs",
         "docker_bin": docker or str(tmp_path / "bin" / "docker"),
         "gradle_image": DIGEST,
         "container_user": "1000:1000",
@@ -130,7 +133,7 @@ async def test_android_native_failure_keeps_log_and_raises(
     with pytest.raises(BuildFailed) as err:
         await AndroidNativeProvider(settings_for(tmp_path, str(fake_docker))).build(request)
     assert err.value.details["exit_code"] == 1
-    assert "gradle exploded" in (request.output_dir.parent / "b1.log").read_text()
+    assert "gradle exploded" in (tmp_path / "logs" / "b1.log").read_text()
 
 
 async def test_android_native_timeout_raises_build_timeout(
@@ -187,14 +190,16 @@ async def test_hostile_container_output_is_rejected_and_never_written_through(
     assert victim.read_text() == "precious"
 
 
-async def test_existing_host_log_is_never_overwritten(tmp_path: Path, fake_docker: Path) -> None:
+async def test_stale_log_symlink_is_replaced_not_written_through(tmp_path: Path) -> None:
     victim = tmp_path / "victim.txt"
     victim.write_text("precious")
     request = request_for(tmp_path)
-    (request.output_dir.parent / "b1.log").symlink_to(victim)
-    with pytest.raises(BuildFailed):
-        await AndroidNativeProvider(settings_for(tmp_path, str(fake_docker))).build(request)
+    settings = settings_for(tmp_path)
+    (tmp_path / "logs" / "b1.log").symlink_to(victim)
+    out = await AndroidNativeProvider(settings).build(request)
     assert victim.read_text() == "precious"
+    assert not out.log_path.is_symlink()
+    assert "BUILD SUCCESSFUL" in out.log_path.read_text()
 
 
 async def test_prebuilt_path_through_symlinked_directory_is_refused(tmp_path: Path) -> None:
@@ -207,13 +212,120 @@ async def test_prebuilt_path_through_symlinked_directory_is_refused(tmp_path: Pa
     assert not (request.output_dir / "app.apk").exists()
 
 
-async def test_prebuilt_failure_after_copy_removes_the_copied_apk(tmp_path: Path) -> None:
+async def test_prebuilt_keeps_an_app_apk_it_did_not_create(tmp_path: Path) -> None:
+    request = request_for(tmp_path, project_file="a.apk")
+    (request.worktree / "a.apk").write_bytes(b"new")
+    (request.output_dir / "app.apk").write_bytes(b"someone else's")
+    with pytest.raises(BuildFailed):
+        await PrebuiltProvider(settings_for(tmp_path)).build(request)
+    assert (request.output_dir / "app.apk").read_bytes() == b"someone else's"
+
+
+async def test_prebuilt_retry_after_failure_works_with_a_leftover_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     request = request_for(tmp_path, project_file="a.apk")
     (request.worktree / "a.apk").write_bytes(b"apk")
-    (request.output_dir.parent / "b1.log").write_text("already here")
+    monkeypatch.setenv("FAKE_DOCKER_AAPT2", "fail")
+    with pytest.raises(BuildFailed):
+        await PrebuiltProvider(settings_for(tmp_path)).build(request)
+    assert (tmp_path / "logs" / "b1.log").exists()
+    assert not (request.output_dir / "app.apk").exists()
+    monkeypatch.setenv("FAKE_DOCKER_AAPT2", "ok")
+    out = await PrebuiltProvider(settings_for(tmp_path)).build(request)
+    assert out.manifest.package_id == "com.example.sample"
+
+
+async def test_prebuilt_fifo_source_is_rejected_without_hanging(tmp_path: Path) -> None:
+    request = request_for(tmp_path, project_file="pipe.apk")
+    os.mkfifo(request.worktree / "pipe.apk")
     with pytest.raises(BuildFailed):
         await PrebuiltProvider(settings_for(tmp_path)).build(request)
     assert not (request.output_dir / "app.apk").exists()
+
+
+async def test_prebuilt_hardlinked_source_is_rejected(tmp_path: Path) -> None:
+    request = request_for(tmp_path, project_file="a.apk")
+    (request.worktree / "a.apk").write_bytes(b"apk")
+    os.link(request.worktree / "a.apk", request.worktree / "b.apk")
+    with pytest.raises(BuildFailed):
+        await PrebuiltProvider(settings_for(tmp_path)).build(request)
+
+
+async def test_prebuilt_work_is_bounded_by_the_request_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_DOCKER_MODE", "hang")
+    request = request_for(tmp_path, project_file="a.apk", timeout_seconds=1)
+    (request.worktree / "a.apk").write_bytes(b"apk")
+    monkeypatch.setenv("FAKE_DOCKER_CREATE", "hang")
+    monkeypatch.setattr("devicefarm.build.docker._CREATE_TIMEOUT_SECONDS", 30)
+    with pytest.raises(BuildTimeout):
+        await PrebuiltProvider(settings_for(tmp_path)).build(request)
+    assert not (request.output_dir / "app.apk").exists()
+
+
+async def test_output_dir_equal_to_output_root_is_rejected(tmp_path: Path) -> None:
+    request = request_for(tmp_path)
+    with pytest.raises(ConfigInvalid) as err:
+        await AndroidNativeProvider(settings_for(tmp_path)).build(
+            request.model_copy(update={"output_dir": tmp_path / "outputs"})
+        )
+    assert err.value.details["field"] == "output_dir"
+
+
+async def test_output_dir_nested_under_another_build_is_rejected(tmp_path: Path) -> None:
+    request = request_for(tmp_path)
+    nested = request.output_dir / "b1"
+    nested.mkdir()
+    with pytest.raises(ConfigInvalid):
+        await AndroidNativeProvider(settings_for(tmp_path)).build(
+            request.model_copy(update={"output_dir": nested})
+        )
+
+
+async def test_output_dir_named_for_another_build_is_rejected(tmp_path: Path) -> None:
+    request = request_for(tmp_path)
+    other = tmp_path / "outputs" / "someone-else"
+    other.mkdir()
+    with pytest.raises(ConfigInvalid):
+        await AndroidNativeProvider(settings_for(tmp_path)).build(
+            request.model_copy(update={"output_dir": other})
+        )
+
+
+def test_log_root_inside_output_root_is_rejected(tmp_path: Path) -> None:
+    settings = settings_for(tmp_path)
+    inside = settings.output_root / "logs"
+    inside.mkdir()
+    inside.chmod(0o700)
+    with pytest.raises(ConfigInvalid):
+        AndroidNativeProvider(replace(settings, log_root=inside))
+
+
+async def test_non_internal_network_fails_before_any_container_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_DOCKER_NETWORK", "false")
+    settings = settings_for(tmp_path, gradle_network="df-internal")
+    request = request_for(tmp_path)
+    with pytest.raises(ConfigInvalid):
+        await AndroidNativeProvider(settings).build(request)
+    assert list(request.output_dir.iterdir()) == []
+    assert not (tmp_path / "containers").exists() or not list((tmp_path / "containers").iterdir())
+
+
+@pytest.mark.parametrize(
+    "toolchain",
+    ["bad key=1\n", "1abc=1\n", "a=1\n" * 17, "=x\n"],
+    ids=["space", "digit-first", "too-many", "empty-key"],
+)
+async def test_hostile_toolchain_file_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, toolchain: str
+) -> None:
+    monkeypatch.setenv("FAKE_DOCKER_TOOLCHAIN", toolchain)
+    with pytest.raises(BuildFailed):
+        await AndroidNativeProvider(settings_for(tmp_path)).build(request_for(tmp_path))
 
 
 async def test_aapt2_runs_in_a_networkless_readonly_container(tmp_path: Path) -> None:
@@ -225,8 +337,9 @@ async def test_aapt2_runs_in_a_networkless_readonly_container(tmp_path: Path) ->
     assert len(aapt) == 2
     for argv in aapt:
         assert {"--network=none", "--read-only", "--cap-drop=ALL"} <= set(argv)
-        assert f"--mount=type=bind,src={request.output_dir},dst=/out,readonly" in argv
+        assert f"--mount=type=bind,src={tmp_path / 'logs' / 'b1.verify'},dst=/out,readonly" in argv
         assert not any("dst=/src" in a for a in argv)
+        assert not any(str(request.output_dir) in a for a in argv)
 
 
 async def test_invalid_apk_per_aapt2_fails_and_removes_the_copy(
