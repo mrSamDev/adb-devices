@@ -10,6 +10,7 @@ from devicefarm.automation.display import DisplayChange
 from devicefarm.contracts.errors import AdbCommandFailed, AdbTimeout
 from devicefarm.contracts.ids import AdbSerial
 from devicefarm.contracts.models import DisplaySettings
+from devicefarm.mcp.apps import clear_app_state
 from devicefarm.mcp.errors import InvalidToolArguments
 from devicefarm.mcp.schemas import DeviceArg, DeviceList, DeviceListing, SessionArg
 from devicefarm.mcp.services import McpServices
@@ -73,6 +74,7 @@ def register_device_tools(
     async def device_release(session_id: SessionArg) -> ReleaseResponse:
         """Release a session; display settings are restored and app state cleared first."""
         session = await gate.open(session_id, "device.release")
+        await clear_app_state(services, session)
         try:
             status = await services.leases.release(session.session_id)
         finally:

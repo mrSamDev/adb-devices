@@ -4,10 +4,17 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
-from devicefarm.contracts.ids import ArtifactId, BuildId, DeviceId, SessionId
-from devicefarm.contracts.models import Device, DisplaySettings, PackageId
+from devicefarm.contracts.ids import ArtifactId, BuildId, DeviceId, JobId, SessionId
+from devicefarm.contracts.models import (
+    BuildManifest,
+    CommitSha,
+    Device,
+    DisplaySettings,
+    PackageId,
+)
+from devicefarm.contracts.states import Framework, JobState
 
 SessionArg = Annotated[SessionId, Field(min_length=1, max_length=128)]
 ArtifactArg = Annotated[ArtifactId, Field(min_length=1, max_length=128)]
@@ -19,6 +26,28 @@ LabelArg = Annotated[str, Field(min_length=1, max_length=MAX_LABEL_CHARS, patter
 
 class _Result(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class JobStatus(_Result):
+    """A build job as the caller sees it; the stored request (a host path) is not included."""
+
+    id: JobId
+    state: JobState
+    created_at: AwareDatetime
+    started_at: AwareDatetime | None
+    finished_at: AwareDatetime | None
+    error_code: str | None
+    error_message: str | None
+
+
+class BuildStatus(_Result):
+    """A build, its manifest once it exists, and the job producing it."""
+
+    build_id: BuildId
+    framework: Framework
+    commit_sha: CommitSha
+    manifest: BuildManifest | None
+    job: JobStatus
 
 
 class DeviceListing(_Result):

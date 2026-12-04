@@ -11,6 +11,7 @@ from mcp_types import CallToolResult, InputRequiredResult
 
 from devicefarm.automation.display import DisplayGuard, DisplayRestoreError
 from devicefarm.contracts.errors import ConfigInvalid
+from devicefarm.mcp.apps import register_app_tools
 from devicefarm.mcp.devices import register_device_tools
 from devicefarm.mcp.errors import failure_result
 from devicefarm.mcp.services import McpServices
@@ -57,6 +58,7 @@ def create_mcp_server(services: McpServices, caller: str) -> FarmMcpServer:
     server = FarmMcpServer(name="devicefarm")
     gate = SessionGate(services, caller)
     register_device_tools(server, services, gate, caller)
+    register_app_tools(server, services, gate, caller)
     return server
 
 
