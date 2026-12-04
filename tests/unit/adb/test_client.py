@@ -188,7 +188,7 @@ async def test_uninstall_is_host_side() -> None:
     assert runner.argv == [("uninstall", "com.example.app")]
 
 
-@pytest.mark.parametrize("payload", PAYLOADS)
+@pytest.mark.parametrize("payload", [p for p in PAYLOADS if not p.startswith("-")])
 async def test_input_text_is_one_quoted_shell_word(payload: str) -> None:
     sdk, runner = client()
     await sdk.input_text(SERIAL, payload)
@@ -197,6 +197,17 @@ async def test_input_text_is_one_quoted_shell_word(payload: str) -> None:
     assert len(argv) == 4
     [word] = shlex.split(argv[3])
     assert word == payload.replace(" ", "%s")
+
+
+@pytest.mark.parametrize("text", ["-rf", "-", "- x"])
+async def test_input_text_with_a_leading_dash_is_refused(text: str) -> None:
+    # Whether the on-device `input` tool reads a leading dash as an option is unverified
+    # (needs hardware), and quoting cannot change that, so it is refused until checked.
+    sdk, runner = client()
+    with pytest.raises(AdbCommandFailed) as err:
+        await sdk.input_text(SERIAL, text)
+    assert "leading '-'" in err.value.message
+    assert runner.commands == []
 
 
 async def test_input_text_empty_is_an_empty_quoted_word() -> None:

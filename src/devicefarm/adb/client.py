@@ -220,6 +220,12 @@ class SubprocessAdbClient:
 
     async def input_text(self, serial: AdbSerial, text: str) -> None:
         """Type text; `input text` reads `%s` as a space, and the shell sees one quoted word."""
+        if text.startswith("-"):
+            raise AdbCommandFailed(
+                "input text with a leading '-' is not supported: the phone's input tool may "
+                "read it as an option and quoting cannot prevent that; rephrase the text",
+                {"serial": serial, "operation": "input_text"},
+            )
         await self._shell(serial, "input", "text", shlex.quote(text.replace(" ", "%s")))
 
     async def press_back(self, serial: AdbSerial) -> None:
