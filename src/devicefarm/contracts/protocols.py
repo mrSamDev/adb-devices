@@ -1,0 +1,195 @@
+"""Interfaces injected into every component, so device workers can move to another host.
+
+AdbClient exposes only named operations with typed arguments. There is deliberately no
+method that takes a shell string or an adb argv. Operations whose output needs parsing
+return the raw text; parsers are pure functions owned by the consuming WP.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import datetime
+from pathlib import Path
+from typing import Protocol
+
+from devicefarm.contracts.ids import AdbSerial, ArtifactId
+from devicefarm.contracts.models import (
+    ArtifactMeta,
+    ArtifactRecord,
+    BuildOutput,
+    BuildRequest,
+    UiHierarchy,
+    UiNode,
+)
+from devicefarm.contracts.states import Framework
+
+
+class Clock(Protocol):
+    """Source of time. The only place anything may read the current time."""
+
+    def now(self) -> datetime:
+        """Return the current timezone-aware UTC time."""
+        ...
+
+
+class AdbClient(Protocol):
+    """Allowlisted adb operations.
+
+    Every method raises `AdbCommandFailed` on a non-zero exit or missing device and
+    `AdbTimeout` when the operation is killed.
+    """
+
+    async def devices_l(self) -> str:
+        """Return the stdout of `adb devices -l`."""
+        ...
+
+    async def connect(self, address: str) -> None:
+        """Connect to a wireless-debugging `host:port`."""
+        ...
+
+    async def getprop(self, serial: AdbSerial) -> str:
+        """Return the full `getprop` listing."""
+        ...
+
+    async def wm_size(self, serial: AdbSerial) -> str:
+        """Return the stdout of `wm size`."""
+        ...
+
+    async def wm_density(self, serial: AdbSerial) -> str:
+        """Return the stdout of `wm density`."""
+        ...
+
+    async def font_scale(self, serial: AdbSerial) -> str:
+        """Return the `system font_scale` setting as printed."""
+        ...
+
+    async def set_density(self, serial: AdbSerial, dpi: int | None) -> None:
+        """Override display density; `None` resets it to the physical value."""
+        ...
+
+    async def set_font_scale(self, serial: AdbSerial, scale: float) -> None:
+        """Set the `system font_scale` setting."""
+        ...
+
+    async def install(self, serial: AdbSerial, apk: Path) -> None:
+        """Install or replace an APK that the build framework already validated."""
+        ...
+
+    async def uninstall(self, serial: AdbSerial, package_id: str) -> None:
+        """Remove a package."""
+        ...
+
+    async def clear_data(self, serial: AdbSerial, package_id: str) -> None:
+        """Clear a package's data (`pm clear`)."""
+        ...
+
+    async def launch(self, serial: AdbSerial, package_id: str) -> None:
+        """Start a package's launcher activity."""
+        ...
+
+    async def force_stop(self, serial: AdbSerial, package_id: str) -> None:
+        """Stop a package."""
+        ...
+
+    async def open_uri(self, serial: AdbSerial, uri: str, package_id: str) -> None:
+        """Fire a VIEW intent for `uri`, restricted to `package_id`."""
+        ...
+
+    async def screencap(self, serial: AdbSerial) -> bytes:
+        """Return a PNG of the current screen."""
+        ...
+
+    async def dump_ui(self, serial: AdbSerial) -> str:
+        """Return the `uiautomator dump` XML."""
+        ...
+
+    async def tap(self, serial: AdbSerial, x: int, y: int) -> None:
+        """Tap at physical pixel coordinates already checked against the screen size."""
+        ...
+
+    async def swipe(  # two points plus duration is the operation itself
+        self, serial: AdbSerial, start: tuple[int, int], end: tuple[int, int], duration_ms: int
+    ) -> None:
+        """Swipe between two checked points."""
+        ...
+
+    async def input_text(self, serial: AdbSerial, text: str) -> None:
+        """Type text; the implementation escapes it for `input text`."""
+        ...
+
+    async def press_back(self, serial: AdbSerial) -> None:
+        """Send the BACK key event."""
+        ...
+
+    async def logcat(self, serial: AdbSerial, since: datetime | None) -> str:
+        """Return a bounded logcat dump, from `since` if given."""
+        ...
+
+
+class BuildProvider(Protocol):
+    """Builds an APK for one framework inside its pinned container."""
+
+    @property
+    def framework(self) -> Framework:
+        """Framework this provider builds."""
+        ...
+
+    async def build(self, request: BuildRequest) -> BuildOutput:
+        """Run the build.
+
+        Raises:
+            BuildFailed: The tool failed or no APK was produced.
+            BuildTimeout: `request.timeout_seconds` elapsed.
+        """
+        ...
+
+
+class AppAdapter(Protocol):
+    """Framework-specific knowledge about a running app."""
+
+    @property
+    def framework(self) -> Framework:
+        """Framework this adapter understands."""
+        ...
+
+    @property
+    def crash_patterns(self) -> Sequence[str]:
+        """Regular expressions that mark a crash in logcat for this framework."""
+        ...
+
+    def test_id_of(self, node: UiNode) -> str | None:
+        """Return the node's test ID, read from whichever attribute the framework uses."""
+        ...
+
+    def route_uri(self, route: str) -> str:
+        """Return the URI that opens `route` directly."""
+        ...
+
+
+class Inspector(Protocol):
+    """Produces a UI hierarchy (uiautomator, WebView over CDP, ...)."""
+
+    @property
+    def name(self) -> str:
+        """Name used in `devicefarm.yaml` `inspectors`."""
+        ...
+
+    async def inspect(self, serial: AdbSerial) -> UiHierarchy:
+        """Capture the current hierarchy."""
+        ...
+
+
+class ArtifactStore(Protocol):
+    """Immutable evidence storage outside any worktree."""
+
+    async def put(self, content: bytes, meta: ArtifactMeta) -> ArtifactRecord:
+        """Store content and return its record with checksum and size."""
+        ...
+
+    async def get(self, artifact_id: ArtifactId) -> bytes:
+        """Return stored content; raises `ArtifactNotFound`."""
+        ...
+
+    async def record(self, artifact_id: ArtifactId) -> ArtifactRecord:
+        """Return the stored record; raises `ArtifactNotFound`."""
+        ...

@@ -89,6 +89,10 @@ ban-relative-imports = "all"
 "datetime.datetime.utcnow".msg = "Use the injected Clock."
 
 [tool.ruff.lint.per-file-ignores]
+# CLAUDE.md names the errors by domain outcome (DeviceUnavailable, LeaseExpired).
+"src/devicefarm/contracts/errors.py" = ["N818"]
+# Fake methods implement protocol methods whose docstrings live in contracts/protocols.py.
+"src/devicefarm/testing/fakes/**" = ["D102"]
 "tests/**" = ["S101", "D", "ANN", "PLR2004", "S105", "S106"]
 "tools/**" = ["D", "T20"]
 ".claude/hooks/**" = ["D", "T20", "INP001"]
