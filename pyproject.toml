@@ -12,7 +12,7 @@ dependencies = [
     "uvicorn>=0.32",
     "structlog>=24.4",
     "aiosqlite>=0.20",
-    "mcp>=1.2",
+    "mcp>=2.3,<3",
     "pillow>=13.0.0",
     "defusedxml>=0.7.1",
 ]
