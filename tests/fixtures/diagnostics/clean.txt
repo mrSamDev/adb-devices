@@ -1,0 +1,8 @@
+12-04 10:15:02.114  4120  4120 I ActivityManager: Start proc 4120:org.example.dfsample/u0a201 for top-activity
+12-04 10:15:02.500  4120  4188 I ReactNativeJS: Running "main"
+12-04 10:15:02.600  4120  4150 I flutter : Synthetic info line
+12-04 10:15:02.700  4120  4120 W AndroidRuntime: Shutting down VM
+12-04 10:15:02.800  4120  4120 D MyTag: Error: this debug line mentions an error but is not a crash
+12-04 10:15:02.900  4120  4188 E ReactNativeJS: Error: console.error from app code, not fatal
+12-04 10:15:03.000  4120  4120 D MyTag: E AndroidRuntime: FATAL EXCEPTION quoted inside a debug message
+12-04 10:15:03.100  4120  4120 I MyTag: ANR in the sentence "ANR in foo" is only text

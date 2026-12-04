@@ -1,0 +1,3 @@
+12-04 10:15:03.100  4120  4150 I flutter : Synthetic info line
+12-04 10:15:03.200  4120  4150 E flutter : [ERROR:flutter/runtime/dart_vm_initializer.cc(41)] Unhandled Exception: Bad state: synthetic
+12-04 10:15:03.201  4120  4150 E flutter : #0      main (package:sample/main.dart:5)
