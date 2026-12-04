@@ -48,25 +48,24 @@ BEARER = "Bearer abcdef0123456789abcdef0123456789"
 CHAINED_PATH = "/Users/operator/.secret-home/token.txt"
 
 
+def _unreadable() -> OSError:
+    return OSError(f"cannot read {CHAINED_PATH}")
+
+
 def hostile_app() -> FastAPI:
     app = failing_app()
 
     @app.get("/hostile")
     async def hostile() -> None:
-        try:
-            raise OSError(f"cannot read {CHAINED_PATH}")
-        except OSError as cause:
-            raise ArtifactRejectedError(
-                f"rejected password=hunter2hunter2 {BEARER}\nERROR forged line\rCR forged",
-                {"note": "password=detailsecret99\nERROR forged detail"},
-            ) from cause
+        cause = _unreadable()
+        raise ArtifactRejectedError(
+            f"rejected password=hunter2hunter2 {BEARER}\nERROR forged line\rCR forged",
+            {"note": "password=detailsecret99\nERROR forged detail"},
+        ) from cause
 
     @app.get("/unexpected")
     async def unexpected() -> None:
-        try:
-            raise OSError(f"cannot read {CHAINED_PATH}")
-        except OSError as cause:
-            raise RuntimeError("password=hunter2hunter2\nERROR forged line") from cause
+        raise RuntimeError("password=hunter2hunter2\nERROR forged line") from _unreadable()
 
     return app
 
@@ -83,7 +82,9 @@ async def test_rendered_log_has_no_secret_host_path_or_forged_line(
     assert text
     for leaked in ("hunter2hunter2", "detailsecret99", BEARER[7:], CHAINED_PATH, "Operator"):
         assert leaked not in text
-    assert not [line for line in text.splitlines() if line.startswith(("ERROR forged", "CR forged"))]
+    assert not [
+        line for line in text.splitlines() if line.startswith(("ERROR forged", "CR forged"))
+    ]
     assert "\\nERROR forged" in text
 
 

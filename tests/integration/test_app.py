@@ -441,7 +441,7 @@ async def test_artifact_store_has_its_own_connection(
     app, _ = build_app(config(tmp_path), clock, fake_adb)
     async with serving(app):
         services = app.state.services
-        store_conn = services.artifacts._conn  # noqa: SLF001  # identity is the property under test
+        store_conn = services.artifacts._conn
         others = [opened[i] for i in range(4)]
         assert store_conn is opened[4]
         assert all(store_conn is not other for other in others)
@@ -453,7 +453,7 @@ async def test_data_dir_owned_by_another_user_is_refused(
 ) -> None:
     cfg = config(tmp_path)
     cfg.data_dir.mkdir(mode=0o700)
-    monkeypatch.setattr(os, "geteuid", lambda: os.stat(cfg.data_dir).st_uid + 1)
+    monkeypatch.setattr(os, "geteuid", lambda: cfg.data_dir.stat().st_uid + 1)
     app, _ = build_app(cfg, clock, fake_adb)
     with pytest.raises(ConfigInvalid, match="must be owned by uid"):
         await start_and_stop(app)
