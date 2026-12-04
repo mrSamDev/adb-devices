@@ -19,7 +19,7 @@ class _Body(BaseModel):
 
 
 class HealthResponse(_Body):
-    """Liveness only; readiness (ADB, DB) is `/ready`."""
+    """Liveness only; readiness (ADB, DB) is `/ready`, a later WP."""
 
     status: Literal["ok"]
 
