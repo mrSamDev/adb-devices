@@ -1,0 +1,115 @@
+from __future__ import annotations
+
+from io import BytesIO
+from pathlib import Path
+
+import pytest
+from PIL import Image, ImageDraw
+
+from devicefarm.contracts.models import Bounds
+from devicefarm.diagnostics.compare import (
+    ImageUndecodableError,
+    MaskSpec,
+    ScreenshotSizeMismatchError,
+    compare_screenshots,
+)
+
+pytestmark = pytest.mark.unit
+
+WIDTH, HEIGHT, STATUS_BAR = 100, 200, 20
+MASK = MaskSpec(status_bar_px=STATUS_BAR)
+# The tests draw into a synthetic screen: grey body, status bar with a "clock" at the left
+# and a "battery" at the right.
+CLOCK = (4, 4, 30, 14)
+BATTERY = (80, 4, 96, 14)
+
+
+def _screen(*, clock: str = "black", battery: str = "green", body: str = "#dddddd") -> Image.Image:
+    image = Image.new("RGB", (WIDTH, HEIGHT), body)
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 0, WIDTH, STATUS_BAR - 1), fill="white")
+    draw.rectangle(CLOCK, fill=clock)
+    draw.rectangle(BATTERY, fill=battery)
+    return image
+
+
+def _png(image: Image.Image) -> bytes:
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def test_identical_screens_do_not_differ() -> None:
+    diff = compare_screenshots(_png(_screen()), _png(_screen()), MASK)
+    assert diff.changed_pixels == 0
+    assert diff.changed_area is None
+
+
+def test_clock_and_battery_changes_are_ignored() -> None:
+    before = _png(_screen(clock="black", battery="green"))
+    after = _png(_screen(clock="#444444", battery="red"))
+    assert compare_screenshots(before, after, MASK).changed_pixels == 0
+
+
+def test_without_status_bar_mask_the_clock_change_is_seen() -> None:
+    before = _png(_screen(clock="black"))
+    after = _png(_screen(clock="#444444"))
+    diff = compare_screenshots(before, after, MaskSpec(status_bar_px=0))
+    assert diff.changed_area == Bounds(left=4, top=4, right=31, bottom=15)
+
+
+def test_body_change_is_reported_with_its_bounding_box() -> None:
+    after = _screen()
+    ImageDraw.Draw(after).rectangle((10, 50, 19, 59), fill="red")
+    diff = compare_screenshots(_png(_screen()), _png(after), MASK)
+    assert diff.changed_pixels == 100
+    assert diff.changed_area == Bounds(left=10, top=50, right=20, bottom=60)
+    assert diff.compared_pixels == WIDTH * (HEIGHT - STATUS_BAR)
+
+
+def test_dynamic_region_is_ignored_but_the_rest_is_not() -> None:
+    after = _screen()
+    draw = ImageDraw.Draw(after)
+    draw.rectangle((10, 50, 19, 59), fill="red")
+    draw.rectangle((60, 150, 69, 159), fill="blue")
+    mask = MaskSpec(
+        status_bar_px=STATUS_BAR, regions=(Bounds(left=0, top=40, right=40, bottom=70),)
+    )
+    diff = compare_screenshots(_png(_screen()), _png(after), mask)
+    assert diff.changed_area == Bounds(left=60, top=150, right=70, bottom=160)
+
+
+def test_difference_within_tolerance_is_ignored() -> None:
+    before = _png(_screen(body="#dddddd"))
+    after = _png(_screen(body="#dedddd"))
+    assert compare_screenshots(before, after, MASK, tolerance=1).changed_pixels == 0
+    assert compare_screenshots(before, after, MASK).changed_pixels > 0
+
+
+def test_size_mismatch_raises_with_both_sizes() -> None:
+    other = Image.new("RGB", (WIDTH, HEIGHT + 1))
+    with pytest.raises(ScreenshotSizeMismatchError) as err:
+        compare_screenshots(_png(_screen()), _png(other), MASK)
+    assert err.value.details["before"] == f"{WIDTH}x{HEIGHT}"
+    assert err.value.details["after"] == f"{WIDTH}x{HEIGHT + 1}"
+
+
+def test_non_png_bytes_raise_a_typed_error() -> None:
+    with pytest.raises(ImageUndecodableError):
+        compare_screenshots(b"not an image", _png(_screen()), MASK)
+
+
+def test_mask_covering_everything_compares_nothing() -> None:
+    full = MaskSpec(status_bar_px=HEIGHT)
+    diff = compare_screenshots(_png(_screen()), _png(_screen(body="red")), full)
+    assert (diff.compared_pixels, diff.changed_pixels) == (0, 0)
+
+
+def test_negative_status_bar_is_rejected() -> None:
+    with pytest.raises(ValueError, match="status_bar_px"):
+        MaskSpec(status_bar_px=-1)
+
+
+def test_recorded_screencap_compares_equal_to_itself() -> None:
+    png = (Path(__file__).parents[1] / "fixtures" / "adb" / "screencap.png").read_bytes()
+    assert compare_screenshots(png, png, MaskSpec(status_bar_px=1)).changed_pixels == 0
