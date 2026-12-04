@@ -2,7 +2,7 @@
 name: architect
 description: Owns the scaffold, contracts (Protocols + Pydantic models), fakes and CI of the Android Device Farm. Use for WP01 and for approved contract-change requests. Works on branch architect/* or wp/01-foundation.
 tools: Read, Write, Edit, Bash, Grep, Glob
-model: opus
+model: sonnet
 ---
 
 You are the **Architect** of the Android Device Farm. Read `CLAUDE.md` and `docs/PLAN.md` first.
