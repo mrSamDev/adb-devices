@@ -35,12 +35,13 @@ _WHOLE_VALUE: Final = re.compile(
 # Long names may carry affixes (sessionToken, auth_token). Short ones (pin, sid, otp) must
 # stand alone or follow `_`/`-`, so "shipping" and "sidebar" are left readable.
 _KEY_NAME: Final = (
-    r"(?:[\w-]{0,40}(?:token|secret|passw(?:or)?d|pwd|api[ _-]?key|private[ _-]?key"
+    r"(?:[\w-]{0,40}(?:token|secret|passw(?:or)?d|passphrase|pwd|api[ _-]?key|private[ _-]?key"
     r"|credential|signature)[\w-]{0,40}"
-    r"|(?:[\w-]{0,40}[_-])?(?:pass|passcode|pin|otp|session|sid)(?:[_-]id)?)"
+    r"|(?:[\w-]{0,40}[_-])?(?:pass|passcode|pin|otp|j?session(?:[_-]?id)?|sid))"
 )
 _KEY_VALUE: Final = re.compile(
     r"(?P<key>[\"']?\b" + _KEY_NAME + r"[\"']?[ \t]{0,8}[=:][ \t]{0,8})"
+    r"(?:bearer[ \t]{1,8})?"
     r"(?:(?P<dq>\")(?:[^\"\\\n]|\\.){0,512}\"|(?P<sq>')(?:[^'\\\n]|\\.){0,512}'"
     r"|[^\s&\"',;}]{1,512})",
     re.IGNORECASE,

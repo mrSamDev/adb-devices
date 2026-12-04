@@ -160,3 +160,44 @@ def test_private_key_begin_past_the_line_cap_still_redacts_the_body() -> None:
 @pytest.mark.parametrize("line", ["spinner=3 shipping=fast", "compass=north", "sidebar=open"])
 def test_short_key_names_do_not_match_inside_other_words(line: str) -> None:
     assert redact(line) == line
+
+
+@pytest.mark.parametrize(
+    ("line", "leaked"),
+    [
+        ("passphrase=SYNTHa1", "SYNTHa1"),
+        ("passphrase: SYNTHa2", "SYNTHa2"),
+        ("sessionId=SYNTHa3", "SYNTHa3"),
+        ("JSESSIONID=SYNTHa4", "SYNTHa4"),
+        ("session_id=SYNTHa5 session-id: SYNTHa6", "SYNTHa5"),
+        ("token: Bearer SYNTHa7", "SYNTHa7"),
+        ('"access_token": "Bearer SYNTHa8"', "SYNTHa8"),
+    ],
+)
+def test_camel_case_names_and_bearer_values_are_redacted(line: str, leaked: str) -> None:
+    assert leaked not in redact(line)
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["shipping=1", "sidebar=1", "pinned=1", "compass=1", "bypass=1", "mypin=1", "sessions=1"],
+)
+def test_similar_looking_names_stay_readable(line: str) -> None:
+    assert redact(line) == line
+
+
+@pytest.mark.parametrize(
+    "hostile",
+    [
+        "session" * 150_000,
+        "passphrase" * 100_000,
+        "x_" * 500_000 + "pin",
+        "token: Bearer " * 70_000,
+        "Bearer " * 150_000,
+        "jsessionid " * 100_000,
+    ],
+)
+def test_changed_patterns_stay_fast_on_hostile_lines(hostile: str) -> None:
+    started = time.monotonic()
+    redact(hostile)
+    assert time.monotonic() - started < 5.0
