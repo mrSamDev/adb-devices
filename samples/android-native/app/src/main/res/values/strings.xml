@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DF Sample</string>
+    <string name="login_title">Sign in</string>
+    <string name="username_hint">Username</string>
+    <string name="password_hint">Password</string>
+    <string name="login_button">Log in</string>
+    <string name="login_error">Enter a username and password</string>
+    <string name="profile_title">Profile</string>
+    <string name="profile_display_name">Display name: %1$s</string>
+    <string name="profile_bio">A deliberately long biography line that does not fit on one line of a phone screen</string>
+    <string name="logout_button">Log out</string>
+    <string name="default_username">guest</string>
+</resources>
