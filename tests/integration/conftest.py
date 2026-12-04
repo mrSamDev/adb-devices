@@ -18,3 +18,4 @@ def fake_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 from tests.integration.api_farm import build_provider, farm  # noqa: E402, F401  # fixtures
+from tests.integration.mcp_farm import mcp_farm  # noqa: E402, F401  # fixture

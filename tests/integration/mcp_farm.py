@@ -1,0 +1,198 @@
+"""Fixtures that run the MCP server over a migrated database and fake backends."""
+
+from __future__ import annotations
+
+import itertools
+import json
+import os
+from collections.abc import AsyncIterator
+from datetime import timedelta
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+import pytest
+from mcp import Client
+from mcp_types import CallToolResult, ImageContent, TextContent
+from PIL import Image
+
+from devicefarm.api.audit import AuditLog
+from devicefarm.automation.display import DisplayGuard
+from devicefarm.automation.inspector import UiAutomatorInspector
+from devicefarm.automation.service import UiAutomation
+from devicefarm.build.store import BuildStore
+from devicefarm.contracts.ids import BuildId, JobId, SessionId
+from devicefarm.contracts.states import Framework
+from devicefarm.db.connection import migrate, open_database
+from devicefarm.discovery.registry import DeviceRegistry
+from devicefarm.jobs.runner import JobRunner, RunnerSettings
+from devicefarm.jobs.store import JobStore
+from devicefarm.mcp.cleanup import restore_display_hook
+from devicefarm.mcp.server import FarmMcpServer, create_mcp_server
+from devicefarm.mcp.services import McpServices, ResetMode
+from devicefarm.scheduling.service import LeaseService, SchedulerSettings
+from devicefarm.testing.fakes import (
+    FakeAdbClient,
+    FakeAppAdapter,
+    FakeArtifactStore,
+    FakeBuildProvider,
+    FakeClock,
+)
+from tests.conftest import ADB_FIXTURES, PHONE_MODELS, SAMPLE_PACKAGE, SERIALS, load_phone
+from tests.integration.api_farm import _seed_devices
+
+AUTOMATION_FIXTURES = Path(__file__).parents[1] / "fixtures" / "automation"
+SHA = "d" * 40
+PIXEL = SERIALS["pixel_7"]
+
+
+def screen_png(width: int = 1080, height: int = 2400) -> bytes:
+    image = Image.new("RGB", (width, height), (0, 0, 255))
+    image.paste((255, 0, 0), (96, 1800, 984, 1944))
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+class McpFarm:
+    """In-process MCP clients for named callers over one shared set of services."""
+
+    def __init__(  # noqa: PLR0917  # a test holder of the farm's parts
+        self,
+        services: McpServices,
+        adb: FakeAdbClient,
+        artifacts: FakeArtifactStore,
+        runner: JobRunner,
+        clock: FakeClock,
+        db_path: Path,
+    ) -> None:
+        self.services = services
+        self.adb = adb
+        self.artifacts = artifacts
+        self.runner = runner
+        self.clock = clock
+        self.db_path = db_path
+        self._servers: dict[str, FarmMcpServer] = {}
+
+    def server_for(self, caller: str) -> FarmMcpServer:
+        if caller not in self._servers:
+            self._servers[caller] = create_mcp_server(self.services, caller)
+        return self._servers[caller]
+
+    async def call(self, caller: str, tool: str, **arguments: Any) -> CallToolResult:
+        async with Client(self.server_for(caller)) as client:
+            return await client.call_tool(tool, arguments)
+
+    async def ok(self, caller: str, tool: str, **arguments: Any) -> dict[str, Any]:
+        result = await self.call(caller, tool, **arguments)
+        assert not result.is_error, result.content
+        return json.loads(_text(result))
+
+    async def failed(self, caller: str, tool: str, **arguments: Any) -> dict[str, Any]:
+        result = await self.call(caller, tool, **arguments)
+        assert result.is_error, result.content
+        body: dict[str, Any] = json.loads(_text(result))
+        assert set(body) == {"error"}
+        assert set(body["error"]) == {"code", "message", "details"}
+        return body["error"]
+
+    async def reserve(self, caller: str, device_id: str = "dev-pixel_7") -> str:
+        reserved = await self.ok(caller, "device.reserve", strategy="explicit", device_id=device_id)
+        return str(reserved["session_id"])
+
+    async def install_build(self, caller: str, session_id: str) -> str:
+        job = await self.ok(
+            caller,
+            "app.build",
+            source={
+                "framework": "prebuilt",
+                "commit_sha": SHA,
+                "worktree": "/srv/worktrees/app",
+                "timeout_seconds": 60,
+            },
+        )
+        await self.runner.join()
+        await self.ok(caller, "app.install", session_id=session_id, build_id=job["build_id"])
+        return str(job["build_id"])
+
+
+def _text(result: CallToolResult) -> str:
+    first = result.content[0]
+    assert isinstance(first, TextContent)
+    return first.text
+
+
+def image_blocks(result: CallToolResult) -> list[ImageContent]:
+    return [block for block in result.content if isinstance(block, ImageContent)]
+
+
+@pytest.fixture
+def farm_root(tmp_path: Path) -> Path:
+    return Path(os.path.realpath(tmp_path))
+
+
+@pytest.fixture
+async def mcp_farm(farm_root: Path, clock: FakeClock) -> AsyncIterator[McpFarm]:
+    root = farm_root
+    fake_adb = FakeAdbClient(
+        devices_l=(ADB_FIXTURES / "devices_l.txt").read_text(),
+        phones={SERIALS[model]: load_phone(model) for model in PHONE_MODELS},
+        apk_packages={
+            root / "store" / "builds" / f"build-{n}" / "app.apk": SAMPLE_PACKAGE
+            for n in range(1, 7)
+        },
+    )
+    db_path = root / "farm.db"
+    lease_conn, job_conn, audit_conn, read_conn = [await open_database(db_path) for _ in range(4)]
+    await migrate(lease_conn)
+    await _seed_devices(lease_conn)
+    for name in ("outputs", "store", "journal"):
+        (root / name).mkdir(mode=0o700)
+    fake_adb.phones[PIXEL].ui_dump = (AUTOMATION_FIXTURES / "sample_app_login.xml").read_text()
+    fake_adb.phones[PIXEL].screencap = screen_png()
+    session_counter = itertools.count(1)
+    job_counter = itertools.count(1)
+    build_counter = itertools.count(1)
+    display = DisplayGuard(fake_adb, root / "journal")
+    jobs = JobStore(job_conn, clock)
+    runner = JobRunner(
+        jobs,
+        BuildStore(root / "store" / "builds", os.geteuid()),
+        {Framework.PREBUILT: FakeBuildProvider(Framework.PREBUILT, SAMPLE_PACKAGE, b"PK", {})},
+        RunnerSettings(
+            workers=1,
+            max_queued=3,
+            max_active_per_caller=3,
+            known_callers=frozenset({"alice", "bob"}),
+            output_root=root / "outputs",
+            new_job_id=lambda: JobId(f"job-{next(job_counter)}"),
+            new_build_id=lambda: BuildId(f"build-{next(build_counter)}"),
+        ),
+    )
+    adapter = FakeAppAdapter(SAMPLE_PACKAGE, "dfsample://{route}")
+    artifacts = FakeArtifactStore(clock)
+    services = McpServices(
+        leases=LeaseService(
+            lease_conn,
+            fake_adb,
+            clock,
+            lambda: SessionId(f"sess-{next(session_counter)}"),
+            SchedulerSettings(timedelta(minutes=15), (restore_display_hook(display),)),
+        ),
+        registry=DeviceRegistry(lease_conn, clock),
+        runner=runner,
+        jobs=jobs,
+        artifacts=artifacts,
+        audit=AuditLog(audit_conn, clock),
+        sessions_conn=read_conn,
+        adb=fake_adb,
+        automation=UiAutomation(fake_adb, UiAutomatorInspector(fake_adb, clock), adapter),
+        display=display,
+        adapter=adapter,
+        clock=clock,
+        reset_modes=frozenset({ResetMode.CLEAR_DATA}),
+    )
+    async with runner.running():
+        yield McpFarm(services, fake_adb, artifacts, runner, clock, db_path)
+    for connection in (lease_conn, job_conn, audit_conn, read_conn):
+        await connection.close()
