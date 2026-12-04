@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import os
+import stat
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from fastapi import FastAPI
 from pydantic import BaseModel, ConfigDict, PositiveInt, SecretStr
@@ -16,8 +17,9 @@ from starlette.routing import Mount
 
 from devicefarm.api.app import ApiServices, create_api
 from devicefarm.api.audit import AuditLog
-from devicefarm.artifacts.store import SqliteArtifactStore
+from devicefarm.artifacts.store import SqliteArtifactStore, enclosing_worktree
 from devicefarm.build.store import BuildStore
+from devicefarm.contracts.errors import ConfigInvalid
 from devicefarm.contracts.ids import BuildId, JobId, SessionId
 from devicefarm.db.connection import migrate, open_database
 from devicefarm.discovery.registry import DeviceRegistry
@@ -34,7 +36,7 @@ if TYPE_CHECKING:
     from devicefarm.contracts.protocols import AdbClient, BuildProvider, Clock
     from devicefarm.contracts.states import Framework
 
-_DATABASE_FILE = "devicefarm.db"
+_DATABASE_FILE: Final = "devicefarm.db"
 
 
 class ServerConfig(BaseModel):
@@ -57,10 +59,15 @@ class ServerConfig(BaseModel):
 
 
 @dataclass(frozen=True, slots=True)
-class _Backends:
+class _Wiring:
+    """What `create_app` was given, with the token snapshot both consumers share."""
+
     adb: AdbClient
     clock: Clock
     providers: Mapping[Framework, BuildProvider]
+    authenticator: BearerAuthenticator
+    known_callers: frozenset[str]
+    euid: int
 
 
 def create_app(
@@ -74,14 +81,20 @@ def create_app(
     Raises:
         ConfigInvalid: No tokens, or a caller name or token the authenticator rejects.
     """
-    authenticator = BearerAuthenticator(config.tokens)
+    tokens = dict(config.tokens)
+    wiring = _Wiring(
+        adb,
+        clock,
+        providers,
+        BearerAuthenticator(tokens),
+        frozenset(tokens),
+        os.geteuid(),
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async with AsyncExitStack() as stack:
-            services, runner = await _build_services(
-                stack, config, authenticator, _Backends(adb, clock, providers)
-            )
+            services, runner = await _build_services(stack, config, wiring)
             await stack.enter_async_context(runner.running())
             app.state.services = services
             mount = Mount("/", app=create_api(services))
@@ -105,33 +118,33 @@ def _unmount(app: FastAPI, mount: Mount) -> None:
 async def _build_services(
     stack: AsyncExitStack,
     config: ServerConfig,
-    authenticator: BearerAuthenticator,
-    backends: _Backends,
+    wiring: _Wiring,
 ) -> tuple[ApiServices, JobRunner]:
-    adb, clock, providers = backends.adb, backends.clock, backends.providers
-    output_root = config.data_dir / "outputs"
-    output_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    adb, clock, providers = wiring.adb, wiring.clock, wiring.providers
+    data_dir = _prepare_data_dir(config.data_dir, wiring.euid)
+    output_root = data_dir / "outputs"
+    output_root.mkdir(mode=0o700, exist_ok=True)
     lease_conn, job_conn, audit_conn, read_conn = [
-        await _open(stack, config.data_dir / _DATABASE_FILE) for _ in range(4)
+        await _open(stack, data_dir / _DATABASE_FILE) for _ in range(4)
     ]
     await migrate(lease_conn)
     jobs = JobStore(job_conn, clock)
     runner = JobRunner(
         jobs,
-        BuildStore(config.data_dir / "builds", os.geteuid()),
+        BuildStore(data_dir / "builds", wiring.euid),
         providers,
         RunnerSettings(
             workers=config.workers,
             max_queued=config.max_queued,
             max_active_per_caller=config.max_active_per_caller,
             output_root=output_root,
-            known_callers=frozenset(config.tokens),
+            known_callers=wiring.known_callers,
             new_job_id=lambda: JobId(f"job-{uuid.uuid4().hex}"),
             new_build_id=lambda: BuildId(f"build-{uuid.uuid4().hex}"),
         ),
     )
     services = ApiServices(
-        authenticator=authenticator,
+        authenticator=wiring.authenticator,
         leases=LeaseService(
             lease_conn,
             adb,
@@ -143,7 +156,7 @@ async def _build_services(
         runner=runner,
         jobs=jobs,
         artifacts=SqliteArtifactStore(
-            read_conn, config.data_dir / "artifacts", clock, {}, lambda: f"art-{uuid.uuid4().hex}"
+            read_conn, data_dir / "artifacts", clock, {}, lambda: f"art-{uuid.uuid4().hex}"
         ),
         audit=AuditLog(audit_conn, clock),
         sessions_conn=read_conn,
@@ -152,7 +165,31 @@ async def _build_services(
     return services, runner
 
 
+def _prepare_data_dir(configured: Path, euid: int) -> Path:
+    """Resolve `configured`; refuse it unless it is private to the farm user and outside git."""
+    data_dir = configured.resolve()
+    worktree = enclosing_worktree(data_dir)
+    if worktree is not None:
+        raise ConfigInvalid(
+            f"data_dir {data_dir} is inside the git worktree {worktree}; "
+            "choose a directory outside every worktree",
+            {"path": str(data_dir), "worktree": str(worktree)},
+        )
+    data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = data_dir.stat()
+    if info.st_uid != euid or info.st_mode & 0o077:
+        raise ConfigInvalid(
+            f"data_dir {data_dir} must be owned by uid {euid} with mode 0700 "
+            f"(it is uid {info.st_uid}, mode {stat.S_IMODE(info.st_mode):04o}); "
+            "chown it and run chmod 700",
+            {"path": str(data_dir)},
+        )
+    return data_dir
+
+
 async def _open(stack: AsyncExitStack, path: Path) -> aiosqlite.Connection:
+    # SQLite gives the -wal and -shm files the main file's mode, so create it 0600 first.
+    os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
     conn = await open_database(path)
     stack.push_async_callback(conn.close)
     return conn

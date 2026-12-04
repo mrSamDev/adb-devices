@@ -67,7 +67,8 @@ class PurgeReport:
     skipped: list[str]
 
 
-def _enclosing_worktree(path: Path) -> Path | None:
+def enclosing_worktree(path: Path) -> Path | None:
+    """Return the nearest directory at or above `path` that holds a `.git` entry."""
     for candidate in (path, *path.parents):
         if (candidate / ".git").exists():
             return candidate
@@ -406,7 +407,7 @@ def _require_private(root: Path, mode: int) -> None:
 
 
 def _require_outside_worktree(root: Path) -> None:
-    worktree = _enclosing_worktree(root)
+    worktree = enclosing_worktree(root)
     if worktree is not None:
         raise ArtifactRejectedError(
             f"artifact root {root} is inside the git worktree {worktree}; "

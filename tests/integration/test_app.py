@@ -230,3 +230,51 @@ async def test_restart_requeues_known_callers_and_fails_removed_ones(
         conn.execute("SELECT state, error_code FROM jobs WHERE id = ?", (removed,)) as cursor,
     ):
         assert tuple(await cursor.fetchone() or ()) == ("failed", "job_interrupted")
+
+
+async def start_and_stop(app: FastAPI) -> None:
+    async with app.router.lifespan_context(app):
+        pass
+
+
+async def test_data_dir_inside_a_worktree_is_refused_and_nothing_is_created(
+    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
+) -> None:
+    (tmp_path / ".git").mkdir()
+    cfg = ServerConfig(tokens=TOKENS, data_dir=tmp_path / "state" / "farm")
+    app, _ = build_app(cfg, clock, fake_adb)
+    with pytest.raises(ConfigInvalid, match="git worktree") as raised:
+        await start_and_stop(app)
+    assert str(tmp_path / "state" / "farm") in raised.value.message
+    assert not (tmp_path / "state").exists()
+
+
+async def test_existing_data_dir_open_to_group_or_others_is_refused(
+    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
+) -> None:
+    cfg = config(tmp_path)
+    cfg.data_dir.mkdir()
+    cfg.data_dir.chmod(0o755)
+    app, _ = build_app(cfg, clock, fake_adb)
+    with pytest.raises(ConfigInvalid, match="chmod 700"):
+        await start_and_stop(app)
+    assert not (cfg.data_dir / "devicefarm.db").exists()
+
+
+async def test_database_files_are_private_even_under_a_permissive_umask(
+    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
+) -> None:
+    cfg = config(tmp_path)
+    app, _ = build_app(cfg, clock, fake_adb)
+    previous = os.umask(0o022)
+    try:
+        async with serving(app) as client:
+            await client.get("/devices", headers=bearer(ALICE))
+            modes = {
+                path.name: path.stat().st_mode & 0o077
+                for path in cfg.data_dir.glob("devicefarm.db*")
+            }
+    finally:
+        os.umask(previous)
+    assert "devicefarm.db" in modes
+    assert modes == dict.fromkeys(modes, 0)
