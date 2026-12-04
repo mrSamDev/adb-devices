@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from collections.abc import AsyncIterator
+import itertools
+import os
+import shutil
+import stat
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -16,7 +20,7 @@ from devicefarm.artifacts.store import (
 )
 from devicefarm.contracts.errors import ArtifactNotFound
 from devicefarm.contracts.ids import ArtifactId, BuildId
-from devicefarm.contracts.models import ArtifactMeta
+from devicefarm.contracts.models import ArtifactMeta, ArtifactRecord
 from devicefarm.contracts.protocols import ArtifactStore
 from devicefarm.contracts.states import ArtifactKind
 from devicefarm.db.connection import migrate, open_database
@@ -60,10 +64,15 @@ def root(tmp_path: Path) -> Path:
     return tmp_path / "artifacts"
 
 
+def _ids() -> Callable[[], str]:
+    counter = itertools.count(1)
+    return lambda: f"art-{next(counter):08x}"
+
+
 @pytest.fixture
 def store(db: aiosqlite.Connection, root: Path, clock: FakeClock) -> SqliteArtifactStore:
     policy = {ArtifactKind.LOGCAT: timedelta(days=7)}
-    return SqliteArtifactStore(db, root, clock, policy)
+    return SqliteArtifactStore(db, root, clock, policy, _ids())
 
 
 async def test_put_records_checksum_size_build_and_commit(
@@ -145,7 +154,7 @@ async def test_root_inside_a_git_worktree_is_rejected(
     (worktree / "sub").mkdir(parents=True)
     (worktree / ".git").write_text("gitdir: /elsewhere\n")
     with pytest.raises(ArtifactRejectedError) as err:
-        SqliteArtifactStore(db, worktree / "sub" / "art", clock, {})
+        SqliteArtifactStore(db, worktree / "sub" / "art", clock, {}, _ids())
     assert "worktree" in err.value.message
 
 
@@ -158,7 +167,7 @@ async def test_root_reached_through_symlink_into_a_worktree_is_rejected(
     link = tmp_path / "link"
     link.symlink_to(worktree)
     with pytest.raises(ArtifactRejectedError):
-        SqliteArtifactStore(db, link, clock, {})
+        SqliteArtifactStore(db, link, clock, {}, _ids())
 
 
 async def test_purge_removes_only_expired_kinds(
@@ -176,14 +185,123 @@ async def test_purge_removes_only_expired_kinds(
     assert await store.get(screenshot.id) == b"png"
 
 
-async def test_purged_ids_are_not_reused(store: SqliteArtifactStore, clock: FakeClock) -> None:
-    gone = await store.put(b"log", _meta())
-    clock.advance(timedelta(days=8))
-    await store.purge_expired()
-    assert (await store.put(b"log", _meta())).id != gone.id
-
-
 async def test_store_satisfies_the_artifact_store_protocol(store: SqliteArtifactStore) -> None:
     protocol_view: ArtifactStore = store
     record = await protocol_view.put(b"x", _meta())
     assert await protocol_view.record(record.id) == record
+
+
+def _names(root: Path) -> list[str]:
+    return sorted(entry.name for entry in root.iterdir())
+
+
+async def _rows(db: aiosqlite.Connection) -> list[str]:
+    async with db.execute("SELECT id FROM artifacts ORDER BY id") as cur:
+        return [row[0] for row in await cur.fetchall()]
+
+
+async def test_mixed_failing_and_succeeding_concurrent_puts_stay_consistent(
+    store: SqliteArtifactStore, db: aiosqlite.Connection, root: Path
+) -> None:
+    async def attempt(i: int) -> tuple[int, ArtifactRecord | None]:
+        build = BuildId("b-missing") if i % 2 else BUILD
+        try:
+            return i, await store.put(f"content-{i}".encode(), _meta(build=build))
+        except ArtifactRejectedError:
+            return i, None
+
+    outcomes = await asyncio.gather(*(attempt(i) for i in range(60)))
+    stored = {i: r for i, r in outcomes if r is not None}
+    assert set(stored) == set(range(0, 60, 2))
+    ids = sorted(r.id for r in stored.values())
+    assert await _rows(db) == ids
+    assert await asyncio.to_thread(_names, root) == ids
+    for i, record in stored.items():
+        assert await store.get(record.id) == f"content-{i}".encode()
+
+
+async def test_duplicate_id_is_not_reported_as_unknown_build(
+    db: aiosqlite.Connection, root: Path, clock: FakeClock
+) -> None:
+    store = SqliteArtifactStore(db, root, clock, {}, lambda: "art-00000001")
+    await store.put(b"one", _meta())
+    with pytest.raises(ArtifactRejectedError) as err:
+        await store.put(b"two", _meta())
+    assert "already exists" in err.value.message
+    assert await store.get(ArtifactId("art-00000001")) == b"one"
+
+
+async def test_failed_put_does_not_delete_a_foreign_file_with_the_same_name(
+    db: aiosqlite.Connection, root: Path, clock: FakeClock
+) -> None:
+    store = SqliteArtifactStore(db, root, clock, {}, lambda: "art-0000000a")
+    await asyncio.to_thread((root / "art-0000000a").write_bytes, b"not ours")
+    with pytest.raises(ArtifactRejectedError):
+        await store.put(b"x", _meta())
+    assert await asyncio.to_thread((root / "art-0000000a").read_bytes) == b"not ours"
+
+
+async def test_unsafe_id_from_the_source_is_rejected(
+    db: aiosqlite.Connection, root: Path, clock: FakeClock
+) -> None:
+    store = SqliteArtifactStore(db, root, clock, {}, lambda: "../escape")
+    with pytest.raises(ArtifactRejectedError):
+        await store.put(b"x", _meta())
+
+
+async def test_grown_file_is_refused_by_size(store: SqliteArtifactStore, root: Path) -> None:
+    record = await store.put(b"abc", _meta())
+    with (root / record.id).open("ab") as handle:
+        await asyncio.to_thread(handle.write, b"def")
+    with pytest.raises(ArtifactIntegrityError):
+        await store.get(record.id)
+
+
+async def test_non_regular_file_is_refused_without_blocking(
+    store: SqliteArtifactStore, root: Path
+) -> None:
+    record = await store.put(b"abc", _meta())
+    path = root / record.id
+    await asyncio.to_thread(path.unlink)
+    await asyncio.to_thread(os.mkfifo, path)
+    with pytest.raises(ArtifactIntegrityError):
+        await store.get(record.id)
+
+
+async def test_root_and_files_are_private(store: SqliteArtifactStore, root: Path) -> None:
+    record = await store.put(b"abc", _meta())
+    assert stat.S_IMODE((await asyncio.to_thread(root.stat)).st_mode) == 0o700
+    assert stat.S_IMODE((await asyncio.to_thread((root / record.id).stat)).st_mode) == 0o600
+
+
+async def test_root_swapped_for_a_symlink_after_construction_is_refused(
+    store: SqliteArtifactStore, root: Path, tmp_path: Path
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    await asyncio.to_thread(elsewhere.mkdir)
+    await asyncio.to_thread(shutil.move, root, tmp_path / "moved")
+    await asyncio.to_thread(root.symlink_to, elsewhere)
+    with pytest.raises(ArtifactRejectedError):
+        await store.put(b"x", _meta())
+    assert await asyncio.to_thread(_names, elsewhere) == []
+
+
+async def test_root_that_became_part_of_a_worktree_is_refused(
+    store: SqliteArtifactStore, root: Path
+) -> None:
+    stored = await store.put(b"x", _meta())
+    await asyncio.to_thread((root.parent / ".git").mkdir)
+    with pytest.raises(ArtifactRejectedError):
+        await store.put(b"x", _meta())
+    with pytest.raises(ArtifactRejectedError):
+        await store.get(stored.id)
+
+
+async def test_purge_removes_files_without_a_row_but_keeps_other_files(
+    store: SqliteArtifactStore, root: Path
+) -> None:
+    kept = await store.put(b"png", _meta(ArtifactKind.SCREENSHOT))
+    await asyncio.to_thread((root / "art-0000dead").write_bytes, b"orphan")
+    await asyncio.to_thread((root / "notes.txt").write_bytes, b"mine")
+    await store.purge_expired()
+    assert await asyncio.to_thread(_names, root) == sorted(["notes.txt", kept.id])
