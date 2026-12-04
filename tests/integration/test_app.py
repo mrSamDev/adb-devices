@@ -72,8 +72,11 @@ def test_config_without_tokens_is_not_accepted_as_open_mode(
 
 
 def test_config_rejects_unknown_keys(tmp_path: Path) -> None:
-    with pytest.raises(ValidationError):
-        ServerConfig.model_validate({"tokens": {}, "data_dir": str(tmp_path), "open_mode": True})
+    valid = {"tokens": {"alice": ALICE}, "data_dir": str(tmp_path)}
+    assert ServerConfig.model_validate(valid).workers == 1
+    with pytest.raises(ValidationError) as raised:
+        ServerConfig.model_validate({**valid, "open_mode": True})
+    assert [error["type"] for error in raised.value.errors()] == ["extra_forbidden"]
 
 
 def test_config_never_shows_tokens_in_repr(tmp_path: Path) -> None:
@@ -135,24 +138,87 @@ async def test_submitted_build_runs_and_is_visible_only_to_its_owner(
     assert their_build.status_code == 404
 
 
-async def test_shutdown_stops_the_runner_and_closes_the_database(
-    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
-) -> None:
-    app, _ = build_app(config(tmp_path), clock, fake_adb)
-    async with serving(app):
-        services = app.state.services
-        runner = services.runner
-        connections = [services.sessions_conn, services.audit._conn, services.jobs._conn]
-        with pytest.raises(RunnerAlreadyRunningError):
-            async with runner.running():
-                pass
-    # Not RunnerAlreadyRunningError: the workers stopped, and the store's connection is shut.
-    with pytest.raises(ValueError, match="no active connection"):
-        async with runner.running():
-            pass
+@pytest.fixture
+def opened(monkeypatch: pytest.MonkeyPatch) -> list[aiosqlite.Connection]:
+    """Every connection the lifespan opens, in order."""
+    connections: list[aiosqlite.Connection] = []
+
+    async def recording(path: Path) -> aiosqlite.Connection:
+        connection = await open_database(path)
+        connections.append(connection)
+        return connection
+
+    monkeypatch.setattr("devicefarm.app.open_database", recording)
+    return connections
+
+
+async def assert_closed(connections: list[aiosqlite.Connection]) -> None:
     for connection in connections:
         with pytest.raises(ValueError, match="no active connection"):
             await connection.execute("SELECT 1")
+
+
+async def test_shutdown_stops_the_runner_and_closes_every_connection(
+    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient, opened: list[aiosqlite.Connection]
+) -> None:
+    app, _ = build_app(config(tmp_path), clock, fake_adb)
+    async with serving(app):
+        runner = app.state.services.runner
+        with pytest.raises(RunnerAlreadyRunningError):
+            async with runner.running():
+                pass
+    assert len(opened) == 5
+    await assert_closed(opened)
+    # Not RunnerAlreadyRunningError: the workers stopped; the store's connection is shut.
+    with pytest.raises(ValueError, match="no active connection"):
+        async with runner.running():
+            pass
+
+
+class BoomError(Exception):
+    pass
+
+
+def _raise_boom(*_: object, **__: object) -> None:
+    raise BoomError
+
+
+async def _migrate_boom(*_: object) -> int:
+    raise BoomError
+
+
+@asynccontextmanager
+async def _running_boom(*_: object) -> AsyncIterator[None]:
+    raise BoomError
+    yield
+
+
+@pytest.mark.parametrize(
+    ("target", "replacement"),
+    [
+        ("devicefarm.app.migrate", _migrate_boom),
+        ("devicefarm.app.SqliteArtifactStore", _raise_boom),
+        ("devicefarm.app.BuildStore", _raise_boom),
+        ("devicefarm.app.JobRunner.running", _running_boom),
+    ],
+)
+async def test_startup_failure_leaves_no_connection_open(
+    target: str,
+    replacement: object,
+    *,
+    tmp_path: Path,
+    clock: FakeClock,
+    fake_adb: FakeAdbClient,
+    opened: list[aiosqlite.Connection],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(target, replacement)
+    app, _ = build_app(config(tmp_path), clock, fake_adb)
+    with pytest.raises(BoomError):
+        await start_and_stop(app)
+    assert opened
+    await assert_closed(opened)
+    assert not hasattr(app.state, "services")
 
 
 async def queue_while_stopped(cfg: ServerConfig, clock: FakeClock, owner: str) -> tuple[str, str]:
@@ -278,3 +344,49 @@ async def test_database_files_are_private_even_under_a_permissive_umask(
         os.umask(previous)
     assert "devicefarm.db" in modes
     assert modes == dict.fromkeys(modes, 0)
+
+
+async def test_symlinked_outputs_directory_is_refused(
+    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
+) -> None:
+    cfg = config(tmp_path)
+    cfg.data_dir.mkdir(mode=0o700)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o700)
+    (cfg.data_dir / "outputs").symlink_to(elsewhere)
+    app, _ = build_app(cfg, clock, fake_adb)
+    with pytest.raises(ConfigInvalid, match="symlink"):
+        await start_and_stop(app)
+
+
+async def test_outputs_directory_writable_by_others_is_refused(
+    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
+) -> None:
+    cfg = config(tmp_path)
+    cfg.data_dir.mkdir(mode=0o700)
+    (cfg.data_dir / "outputs").mkdir(mode=0o700)
+    (cfg.data_dir / "outputs").chmod(0o777)
+    app, _ = build_app(cfg, clock, fake_adb)
+    with pytest.raises(ConfigInvalid, match="group/other-writable"):
+        await start_and_stop(app)
+
+
+async def test_token_mapping_changed_after_create_app_changes_nothing(
+    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
+) -> None:
+    tokens = dict(TOKENS)
+    app, _ = build_app(ServerConfig(tokens=tokens, data_dir=tmp_path / "farm"), clock, fake_adb)
+    tokens["mallory"] = SecretStr("m" * 40)
+    del tokens["bob"]
+    async with serving(app) as client:
+        mallory = await client.get("/health", headers=bearer("m" * 40))
+        bob = await client.get("/health", headers=bearer(BOB))
+        callers = app.state.services.runner._settings.known_callers
+    assert (mallory.status_code, bob.status_code) == (401, 200)
+    assert callers == {"alice", "bob"}
+
+
+def test_config_bounds_reject_values_that_would_overflow_at_startup(tmp_path: Path) -> None:
+    for field in ("workers", "max_queued", "max_active_per_caller", "lease_ttl_seconds"):
+        with pytest.raises(ValidationError):
+            ServerConfig(tokens=TOKENS, data_dir=tmp_path, **{field: 10**12})

@@ -9,15 +9,16 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Annotated, Final
 
 from fastapi import FastAPI
-from pydantic import BaseModel, ConfigDict, PositiveInt, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from starlette.routing import Mount
 
 from devicefarm.api.app import ApiServices, create_api
 from devicefarm.api.audit import AuditLog
 from devicefarm.artifacts.store import SqliteArtifactStore, enclosing_worktree
+from devicefarm.build.paths import require_private_root
 from devicefarm.build.store import BuildStore
 from devicefarm.contracts.errors import ConfigInvalid
 from devicefarm.contracts.ids import BuildId, JobId, SessionId
@@ -46,16 +47,19 @@ class ServerConfig(BaseModel):
     refuses to start. The same mapping decides which job owners still exist after a
     restart. `data_dir` holds the database, artifacts, published builds and build output,
     and must be private to the farm's user and outside any git worktree.
+
+    The four numeric limits and their upper bounds are the architect's chosen defaults, not
+    values from the plan; change them with the Integrator.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     tokens: dict[str, SecretStr]
     data_dir: Path
-    workers: PositiveInt = 1
-    max_queued: PositiveInt = 8
-    max_active_per_caller: PositiveInt = 4
-    lease_ttl_seconds: PositiveInt = 900
+    workers: Annotated[int, Field(ge=1, le=64)] = 1
+    max_queued: Annotated[int, Field(ge=1, le=10_000)] = 8
+    max_active_per_caller: Annotated[int, Field(ge=1, le=1_000)] = 4
+    lease_ttl_seconds: Annotated[int, Field(ge=1, le=86_400)] = 900
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,10 +126,9 @@ async def _build_services(
 ) -> tuple[ApiServices, JobRunner]:
     adb, clock, providers = wiring.adb, wiring.clock, wiring.providers
     data_dir = _prepare_data_dir(config.data_dir, wiring.euid)
-    output_root = data_dir / "outputs"
-    output_root.mkdir(mode=0o700, exist_ok=True)
-    lease_conn, job_conn, audit_conn, read_conn = [
-        await _open(stack, data_dir / _DATABASE_FILE) for _ in range(4)
+    output_root = _prepare_output_root(data_dir / "outputs", wiring.euid)
+    lease_conn, job_conn, audit_conn, read_conn, artifact_conn = [
+        await _open(stack, data_dir / _DATABASE_FILE) for _ in range(5)
     ]
     await migrate(lease_conn)
     jobs = JobStore(job_conn, clock)
@@ -156,13 +159,24 @@ async def _build_services(
         runner=runner,
         jobs=jobs,
         artifacts=SqliteArtifactStore(
-            read_conn, data_dir / "artifacts", clock, {}, lambda: f"art-{uuid.uuid4().hex}"
+            artifact_conn, data_dir / "artifacts", clock, {}, lambda: f"art-{uuid.uuid4().hex}"
         ),
         audit=AuditLog(audit_conn, clock),
         sessions_conn=read_conn,
         adb=adb,
     )
     return services, runner
+
+
+def _prepare_output_root(output_root: Path, euid: int) -> Path:
+    if output_root.is_symlink():
+        raise ConfigInvalid(
+            f"{output_root} is a symlink; remove it so build output stays inside data_dir",
+            {"path": str(output_root)},
+        )
+    output_root.mkdir(mode=0o700, exist_ok=True)
+    require_private_root(output_root, euid)
+    return output_root
 
 
 def _prepare_data_dir(configured: Path, euid: int) -> Path:
