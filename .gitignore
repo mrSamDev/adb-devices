@@ -24,3 +24,7 @@ artifacts/
 *.apk
 *.aab
 .claude/settings.local.json
+
+# Gradle output of sample apps (WP02, WP15, WP16)
+samples/**/build/
+samples/**/.gradle/
