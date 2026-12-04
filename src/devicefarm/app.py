@@ -84,7 +84,10 @@ def create_app(
             )
             await stack.enter_async_context(runner.running())
             app.state.services = services
-            app.router.routes.append(Mount("/", app=create_api(services)))
+            mount = Mount("/", app=create_api(services))
+            app.router.routes.append(mount)
+            # Registered after the runner and connections, so it runs before they close.
+            stack.callback(_unmount, app, mount)
             yield
 
     # The API app mounted in the lifespan serves its own docs behind the token; docs routes
@@ -92,6 +95,11 @@ def create_app(
     return FastAPI(
         title="devicefarm", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
     )
+
+
+def _unmount(app: FastAPI, mount: Mount) -> None:
+    app.router.routes.remove(mount)
+    del app.state.services
 
 
 async def _build_services(

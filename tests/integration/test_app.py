@@ -187,6 +187,33 @@ async def queue_while_stopped(cfg: ServerConfig, clock: FakeClock, owner: str) -
         await conn.close()
 
 
+async def test_request_after_shutdown_is_refused_not_a_server_error(
+    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
+) -> None:
+    app, _ = build_app(config(tmp_path), clock, fake_adb)
+    transport = httpx.ASGITransport(app=app)
+    async with app.router.lifespan_context(app):
+        pass
+    async with httpx.AsyncClient(transport=transport, base_url="http://farm") as client:
+        response = await client.get("/devices", headers=bearer(ALICE))
+    assert response.status_code == 404
+    assert not hasattr(app.state, "services")
+
+
+async def test_the_same_app_can_start_again_with_fresh_connections(
+    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
+) -> None:
+    app, _ = build_app(config(tmp_path), clock, fake_adb)
+    async with serving(app) as client:
+        first = (await client.get("/devices", headers=bearer(ALICE))).status_code
+        first_conn = app.state.services.sessions_conn
+    async with serving(app) as client:
+        second = (await client.get("/devices", headers=bearer(ALICE))).status_code
+        second_conn = app.state.services.sessions_conn
+    assert (first, second) == (200, 200)
+    assert second_conn is not first_conn
+
+
 async def test_restart_requeues_known_callers_and_fails_removed_ones(
     tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
 ) -> None:
