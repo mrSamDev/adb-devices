@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 from typing import Any
 
@@ -57,6 +58,26 @@ SESSION_CALLS: dict[str, dict[str, Any]] = {
     "diag.logs": {},
     "diag.crash_info": {},
 }
+# (tool, argument) -> JSON-schema facts the client sees; unwrapped from Optional.
+TYPES: dict[tuple[str, str], dict[str, Any]] = {
+    ("device.release", "session_id"): {"type": "string", "minLength": 1, "maxLength": 128},
+    ("device.reserve", "strategy"): {"enum": ["automatic", "explicit"]},
+    ("device.reserve", "device_id"): {"type": "string", "minLength": 1, "maxLength": 128},
+    ("device.set_display", "font_scale"): {"type": "number"},
+    ("device.set_display", "density"): {"type": "integer"},
+    ("app.get_build", "build_id"): {"type": "string", "minLength": 1, "maxLength": 128},
+    ("app.reset", "mode"): {"$ref": "#/$defs/ResetMode"},
+    ("ui.open_route", "route"): {"type": "string", "minLength": 1, "maxLength": 200},
+    ("ui.screenshot", "label"): {"type": "string", "minLength": 1, "maxLength": 100},
+    ("ui.inspect", "max_nodes"): {"type": "integer", "minimum": 1, "maximum": 500},
+    ("ui.swipe", "duration_ms"): {"type": "integer", "minimum": 1, "maximum": 10000},
+    ("ui.enter_text", "text"): {"type": "string", "maxLength": 1000},
+    ("ui.wait_for", "max_attempts"): {"type": "integer", "minimum": 1, "maximum": 10},
+    ("diag.logs", "max_bytes"): {"type": "integer", "minimum": 1, "maximum": 65536},
+    ("diag.logs", "tags"): {"type": "array", "maxItems": 20},
+    ("evidence.compare", "before_id"): {"type": "string", "minLength": 1, "maxLength": 128},
+    ("evidence.compare", "status_bar_px"): {"type": "integer", "minimum": 0, "maximum": 1000},
+}
 FORBIDDEN_WORDS = re.compile(r"shell|adb|command|cmd|argv|exec|script", re.IGNORECASE)
 
 
@@ -76,6 +97,19 @@ async def test_every_tool_schema_matches_its_contract(mcp_farm: McpFarm) -> None
         assert set(schema.get("required", [])) == required, name
         assert set(schema["properties"]) == required | optional, name
         assert tool.description, name
+
+
+def _unwrap(prop: dict[str, Any]) -> dict[str, Any]:
+    options = [o for o in prop.get("anyOf", []) if o.get("type") != "null"]
+    return options[0] if options else prop
+
+
+async def test_argument_types_and_bounds_match_their_contract(mcp_farm: McpFarm) -> None:
+    tools = await _tools(mcp_farm)
+    for (name, argument), expected in TYPES.items():
+        actual = _unwrap(tools[name].input_schema["properties"][argument])
+        facts = {key: actual[key] for key in expected if key in actual}
+        assert facts == expected, (name, argument, actual)
 
 
 async def test_no_tool_or_argument_names_a_raw_shell_or_adb_command(mcp_farm: McpFarm) -> None:
@@ -121,3 +155,46 @@ async def test_a_tool_without_its_session_argument_fails_in_the_error_shape(
 async def test_an_unknown_tool_fails_in_the_error_shape(mcp_farm: McpFarm) -> None:
     error = await mcp_farm.failed("alice", "device.shell", command="id")
     assert set(error) == {"code", "message", "details"}
+
+
+NON_SESSION_CALLS: dict[str, dict[str, Any]] = {
+    "device.list": {"filters": {"bogus": 1}},
+    "device.reserve": {"strategy": "nearest"},
+    "app.build": {"source": {}},
+    "app.get_build": {"build_id": ""},
+    "evidence.compare": {"before_id": "a"},
+}
+
+
+@pytest.mark.parametrize("tool", sorted(NON_SESSION_CALLS))
+async def test_tools_without_a_session_fail_in_the_error_shape(
+    mcp_farm: McpFarm, tool: str
+) -> None:
+    error = await mcp_farm.failed("alice", tool, **NON_SESSION_CALLS[tool])
+    assert error["code"] == "invalid_request"
+
+
+def _snapshot(farm: McpFarm) -> dict[str, Any]:
+    return {
+        "phones": copy.deepcopy(farm.adb.phones),
+        "artifacts": len(farm.artifacts._records),  # the fake has no listing
+        "installed": dict(farm.services.installed),
+        "packages": copy.deepcopy(farm.services.installed_packages),
+        "usage": copy.deepcopy(farm.services.screenshot_usage),
+    }
+
+
+@pytest.mark.parametrize("tool", sorted(SESSION_CALLS))
+async def test_a_foreign_session_changes_nothing_anywhere(mcp_farm: McpFarm, tool: str) -> None:
+    session_id = await mcp_farm.reserve("alice")
+    await mcp_farm.install_build("alice", session_id)
+    mcp_farm.adb.phones[SERIALS["pixel_7"]].display = mcp_farm.adb.phones[
+        SERIALS["pixel_7"]
+    ].display
+    before = _snapshot(mcp_farm)
+    devices_before = await mcp_farm.services.registry.list_devices()
+    await mcp_farm.failed("bob", tool, session_id=session_id, **SESSION_CALLS[tool])
+    assert _snapshot(mcp_farm) == before
+    assert await mcp_farm.services.registry.list_devices() == devices_before
+    still_alice = await mcp_farm.ok("alice", "device.heartbeat", session_id=session_id)
+    assert still_alice["lease_id"] == session_id
