@@ -87,13 +87,25 @@ async def test_install_refuses_another_callers_build(mcp_farm: McpFarm) -> None:
 async def test_install_refuses_a_build_that_has_not_finished(mcp_farm: McpFarm) -> None:
     session_id = await mcp_farm.reserve("alice")
     await mcp_farm.runner.join()
-    accepted = await mcp_farm.ok("alice", "app.build", source=SOURCE)
-    # Not joined: the worker has not run yet, so the build has no manifest.
+    # Armed before the submit: the worker may otherwise finish the build before install runs.
+    mcp_farm.held.hold()
+    accepted = await mcp_farm.ok(
+        "alice",
+        "app.build",
+        source={
+            "framework": "android-native",
+            "commit_sha": SHA,
+            "worktree": "/srv/worktrees/app",
+            "timeout_seconds": 60,
+        },
+    )
+    await mcp_farm.held.started.wait()
     error = await mcp_farm.failed(
         "alice", "app.install", session_id=session_id, build_id=accepted["build_id"]
     )
     assert error["code"] == "build_not_found"
     assert "poll app.get_build" in error["message"]
+    mcp_farm.held.release.set()
 
 
 @pytest.mark.parametrize("tool", ["app.launch", "app.stop"])

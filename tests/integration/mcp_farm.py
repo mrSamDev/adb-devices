@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import json
 import os
@@ -23,6 +24,7 @@ from devicefarm.automation.inspector import UiAutomatorInspector
 from devicefarm.automation.service import UiAutomation
 from devicefarm.build.store import BuildStore
 from devicefarm.contracts.ids import AdbSerial, BuildId, JobId, SessionId
+from devicefarm.contracts.models import BuildOutput, BuildRequest
 from devicefarm.contracts.states import Framework
 from devicefarm.db.connection import migrate, open_database
 from devicefarm.discovery.registry import DeviceRegistry
@@ -76,6 +78,39 @@ class FakeForeground:
         return self.shown.get(serial, SAMPLE_PACKAGE)
 
 
+class HangingBuildProvider:
+    """A build that blocks once armed, so a test can hold a build at "no manifest yet".
+
+    Arm it before submitting: the worker may start at any moment after the submit, and a
+    test that instead waits for the build to be running is back to racing the worker.
+    """
+
+    def __init__(self, framework: Framework, package_id: str) -> None:
+        self._framework = framework
+        self._package_id = package_id
+        self._armed = False
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    @property
+    def framework(self) -> Framework:
+        return self._framework
+
+    def hold(self) -> None:
+        """Arm the hold; every later build waits for `release`."""
+        self._armed = True
+
+    async def build(self, request: BuildRequest) -> BuildOutput:
+        if not self._armed:
+            return await self._delegate(request)
+        self.started.set()
+        await self.release.wait()
+        return await self._delegate(request)
+
+    async def _delegate(self, request: BuildRequest) -> BuildOutput:
+        return await FakeBuildProvider(self._framework, self._package_id, b"PK2", {}).build(request)
+
+
 class McpFarm:
     """In-process MCP clients for named callers over one shared set of services."""
 
@@ -88,6 +123,7 @@ class McpFarm:
         clock: FakeClock,
         db_path: Path,
         foreground: FakeForeground,
+        held: HangingBuildProvider,
     ) -> None:
         self.services = services
         self.adb = adb
@@ -96,6 +132,7 @@ class McpFarm:
         self.clock = clock
         self.db_path = db_path
         self.foreground = foreground
+        self.held = held
         self._servers: dict[str, FarmMcpServer] = {}
 
     def server_for(self, caller: str) -> FarmMcpServer:
@@ -189,15 +226,14 @@ async def mcp_farm(farm_root: Path, clock: FakeClock) -> AsyncIterator[McpFarm]:
     locks = DeviceLocks()
     foreground = FakeForeground()
     jobs = JobStore(job_conn, clock)
+    # The held provider keeps ANDROID_NATIVE's build 2 behaviour when it is not armed.
+    held = HangingBuildProvider(Framework.ANDROID_NATIVE, SECOND_PACKAGE)
     runner = JobRunner(
         jobs,
         BuildStore(root / "store" / "builds", os.geteuid()),
         {
             Framework.PREBUILT: FakeBuildProvider(Framework.PREBUILT, SAMPLE_PACKAGE, b"PK", {}),
-            # Build 2 is the second one every test submits, so its APK holds another package.
-            Framework.ANDROID_NATIVE: FakeBuildProvider(
-                Framework.ANDROID_NATIVE, SECOND_PACKAGE, b"PK2", {}
-            ),
+            Framework.ANDROID_NATIVE: held,
         },
         RunnerSettings(
             workers=1,
@@ -243,7 +279,11 @@ async def mcp_farm(farm_root: Path, clock: FakeClock) -> AsyncIterator[McpFarm]:
         records=records,
         locks=locks,
     )
-    async with runner.running():
-        yield McpFarm(services, fake_adb, artifacts, runner, clock, db_path, foreground)
+    try:
+        async with runner.running():
+            yield McpFarm(services, fake_adb, artifacts, runner, clock, db_path, foreground, held)
+    finally:
+        # A failed test leaves the build parked; the runner cancels it on exit regardless.
+        held.release.set()
     for connection in (lease_conn, job_conn, audit_conn, read_conn):
         await connection.close()
