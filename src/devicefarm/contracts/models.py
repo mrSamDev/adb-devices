@@ -3,9 +3,17 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Final
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    NonNegativeInt,
+    PositiveInt,
+)
 
 from devicefarm.contracts.ids import AdbSerial, ArtifactId, BuildId, DeviceId, SessionId
 from devicefarm.contracts.states import (
@@ -18,6 +26,29 @@ from devicefarm.contracts.states import (
 
 type CommitSha = Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")]
 type Port = Annotated[int, Field(ge=1, le=65535)]
+
+PACKAGE_ID_PATTERN: Final = r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$"
+type PackageId = Annotated[str, Field(pattern=PACKAGE_ID_PATTERN)]
+
+# Schemes that reach device content or other apps' components rather than the app
+# under test; a deep link must never open them.
+BLOCKED_URI_SCHEMES: Final = frozenset({"file", "content", "intent", "javascript", "data"})
+
+
+def _allowed_scheme(uri: str) -> str:
+    scheme = uri.partition(":")[0]
+    if scheme in BLOCKED_URI_SCHEMES:
+        raise ValueError(f"URI scheme {scheme!r} is not allowed for deep links")
+    return uri
+
+
+# `scheme://` followed only by RFC 3986 characters minus quote, backtick, `$`,
+# backslash and whitespace, so a URI cannot carry shell syntax or a second argument.
+type AppUri = Annotated[
+    str,
+    Field(pattern=r"^[a-z][a-z0-9+.\-]*://[A-Za-z0-9\-._~:/?#\[\]@!&()*+,;=%]*$"),
+    AfterValidator(_allowed_scheme),
+]
 
 
 class _Contract(BaseModel):

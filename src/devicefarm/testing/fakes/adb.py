@@ -7,17 +7,22 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from pydantic import SecretStr
+from pydantic import SecretStr, TypeAdapter
 
 from devicefarm.contracts.errors import AdbCommandFailed
 from devicefarm.contracts.ids import AdbSerial
 from devicefarm.contracts.models import (
     AdbAddress,
+    AppUri,
     BatteryStatus,
     DisplaySettings,
     DisplaySize,
     MdnsService,
+    PackageId,
 )
+
+_PACKAGE_ID: TypeAdapter[str] = TypeAdapter(PackageId)
+_APP_URI: TypeAdapter[str] = TypeAdapter(AppUri)
 
 
 def _serial_of(address: AdbAddress) -> AdbSerial:
@@ -81,6 +86,7 @@ class FakeAdbClient:
         return phone
 
     def _installed(self, serial: AdbSerial, package_id: str, operation: str) -> FakePhone:
+        _PACKAGE_ID.validate_python(package_id)
         phone = self._phone(serial, operation)
         if package_id not in phone.installed_packages:
             raise AdbCommandFailed(
@@ -146,23 +152,25 @@ class FakeAdbClient:
             )
         phone.installed_packages.add(package_id)
 
-    async def uninstall(self, serial: AdbSerial, package_id: str) -> None:
+    async def uninstall(self, serial: AdbSerial, package_id: PackageId) -> None:
         phone = self._installed(serial, package_id, "uninstall")
         phone.installed_packages.discard(package_id)
         phone.running_packages.discard(package_id)
 
-    async def clear_data(self, serial: AdbSerial, package_id: str) -> None:
+    async def clear_data(self, serial: AdbSerial, package_id: PackageId) -> None:
         phone = self._installed(serial, package_id, "clear_data")
         phone.cleared_packages.append(package_id)
         phone.running_packages.discard(package_id)
 
-    async def launch(self, serial: AdbSerial, package_id: str) -> None:
+    async def launch(self, serial: AdbSerial, package_id: PackageId) -> None:
         self._installed(serial, package_id, "launch").running_packages.add(package_id)
 
-    async def force_stop(self, serial: AdbSerial, package_id: str) -> None:
+    async def force_stop(self, serial: AdbSerial, package_id: PackageId) -> None:
+        _PACKAGE_ID.validate_python(package_id)
         self._phone(serial, "force_stop").running_packages.discard(package_id)
 
-    async def open_uri(self, serial: AdbSerial, uri: str, package_id: str) -> None:
+    async def open_uri(self, serial: AdbSerial, uri: AppUri, package_id: PackageId) -> None:
+        _APP_URI.validate_python(uri)
         phone = self._installed(serial, package_id, "open_uri")
         phone.opened_uris.append(uri)
         phone.running_packages.add(package_id)

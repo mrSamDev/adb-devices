@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
 from devicefarm.contracts.errors import AdbCommandFailed
 from devicefarm.contracts.ids import AdbSerial
@@ -87,6 +87,24 @@ async def test_battery_status_is_per_phone(fake_adb: FakeAdbClient) -> None:
     fake_adb.phones[PIXEL].online = False
     with pytest.raises(AdbCommandFailed):
         await fake_adb.battery_status(PIXEL)
+
+
+@pytest.mark.parametrize("package_id", ["x; reboot", "-k", "$(id)", "a'b"])
+async def test_fake_rejects_invalid_package_ids_like_a_real_client(
+    fake_adb: FakeAdbClient, package_id: str
+) -> None:
+    with pytest.raises(ValidationError):
+        await fake_adb.clear_data(PIXEL, package_id)
+    with pytest.raises(ValidationError):
+        await fake_adb.force_stop(PIXEL, package_id)
+
+
+@pytest.mark.parametrize("uri", ["dfsample://x; reboot", "file:///sdcard/x", "a\nb"])
+async def test_fake_rejects_unsafe_uris(fake_adb: FakeAdbClient, uri: str) -> None:
+    await fake_adb.install(PIXEL, SAMPLE_APK)
+    with pytest.raises(ValidationError):
+        await fake_adb.open_uri(PIXEL, uri, SAMPLE_PACKAGE)
+    assert fake_adb.phones[PIXEL].opened_uris == []
 
 
 async def test_install_launch_clear_uninstall_lifecycle(fake_adb: FakeAdbClient) -> None:

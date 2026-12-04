@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import inspect
+import typing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from devicefarm.contracts import errors, models, protocols
 from devicefarm.contracts.ids import AdbSerial, BuildId
@@ -161,3 +162,63 @@ def test_build_manifest_requires_full_checksum() -> None:
             apk_sha256="abc",
             toolchain={},
         )
+
+
+INJECTION = ["x; reboot", "$(id)", "`id`", "a'b", "a\nb", "-rf", "--user 0"]
+
+
+@pytest.mark.parametrize("value", [*INJECTION, "", "com", "com..x", "1com.x", "com.x-y"])
+def test_package_id_rejects_non_package_strings(value: str) -> None:
+    with pytest.raises(ValidationError):
+        TypeAdapter(models.PackageId).validate_python(value)
+
+
+@pytest.mark.parametrize("value", ["com.example.myapp", "org.example.dfsample", "a.b_c.D9"])
+def test_package_id_accepts_package_names(value: str) -> None:
+    assert TypeAdapter(models.PackageId).validate_python(value) == value
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        *INJECTION,
+        "myapp://route/a b",
+        "myapp://route/\x00",
+        "file:///sdcard/x",
+        "content://contacts/1",
+        "intent://scan/#Intent;scheme=zxing;end",
+        "javascript://alert(1)",
+        "data://text/plain,x",
+        "MYAPP://upper",
+        "noscheme",
+        "-d://x",
+    ],
+)
+def test_app_uri_rejects_unsafe_values(value: str) -> None:
+    with pytest.raises(ValidationError):
+        TypeAdapter(models.AppUri).validate_python(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "myapp://debug/route/profile",
+        "dfsample://route/login?user=a&x=1",
+        "https://example.org/p#frag",
+    ],
+)
+def test_app_uri_accepts_app_and_web_links(value: str) -> None:
+    assert TypeAdapter(models.AppUri).validate_python(value) == value
+
+
+def test_adb_client_package_and_uri_params_use_validated_types() -> None:
+    checked = 0
+    for name, member in inspect.getmembers(protocols.AdbClient, inspect.isfunction):
+        hints = typing.get_type_hints(member, globalns=vars(protocols))
+        if "package_id" in hints:
+            assert hints["package_id"] is models.PackageId, name
+            checked += 1
+        if "uri" in hints:
+            assert hints["uri"] is models.AppUri, name
+            checked += 1
+    assert checked == 6

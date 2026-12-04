@@ -18,6 +18,7 @@ from pydantic import SecretStr
 from devicefarm.contracts.ids import AdbSerial, ArtifactId
 from devicefarm.contracts.models import (
     AdbAddress,
+    AppUri,
     ArtifactMeta,
     ArtifactRecord,
     BatteryStatus,
@@ -26,6 +27,7 @@ from devicefarm.contracts.models import (
     DisplaySettings,
     DisplaySize,
     MdnsService,
+    PackageId,
     UiHierarchy,
     UiNode,
 )
@@ -45,6 +47,11 @@ class AdbClient(Protocol):
 
     Every method raises `AdbCommandFailed` on a non-zero exit or missing device and
     `AdbTimeout` when the operation is killed.
+
+    Implementations must validate `PackageId` and `AppUri` arguments with a pydantic
+    `TypeAdapter` on entry (annotations alone do not validate). `adb shell` joins its
+    argv with spaces and hands the string to the phone's `sh`, so every argument bound
+    for the device shell must also be quoted (`shlex.quote`) even after validation.
     """
 
     async def devices_l(self) -> str:
@@ -95,23 +102,23 @@ class AdbClient(Protocol):
         """Install or replace an APK that the build framework already validated."""
         ...
 
-    async def uninstall(self, serial: AdbSerial, package_id: str) -> None:
+    async def uninstall(self, serial: AdbSerial, package_id: PackageId) -> None:
         """Remove a package."""
         ...
 
-    async def clear_data(self, serial: AdbSerial, package_id: str) -> None:
+    async def clear_data(self, serial: AdbSerial, package_id: PackageId) -> None:
         """Clear a package's data (`pm clear`)."""
         ...
 
-    async def launch(self, serial: AdbSerial, package_id: str) -> None:
+    async def launch(self, serial: AdbSerial, package_id: PackageId) -> None:
         """Start a package's launcher activity."""
         ...
 
-    async def force_stop(self, serial: AdbSerial, package_id: str) -> None:
+    async def force_stop(self, serial: AdbSerial, package_id: PackageId) -> None:
         """Stop a package."""
         ...
 
-    async def open_uri(self, serial: AdbSerial, uri: str, package_id: str) -> None:
+    async def open_uri(self, serial: AdbSerial, uri: AppUri, package_id: PackageId) -> None:
         """Fire a VIEW intent for `uri`, restricted to `package_id`."""
         ...
 

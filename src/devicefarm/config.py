@@ -15,6 +15,7 @@ import yaml
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PositiveInt, ValidationError
 
 from devicefarm.contracts.errors import ConfigInvalid
+from devicefarm.contracts.models import PackageId
 from devicefarm.contracts.states import Framework
 
 
@@ -55,7 +56,7 @@ class AppSection(_Section):
     """`app:` block."""
 
     framework: Framework
-    package_id: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$")
+    package_id: PackageId
 
 
 class BuildSection(_Section):
