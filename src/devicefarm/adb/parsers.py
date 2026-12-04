@@ -21,6 +21,7 @@ _DENSITY: Final = re.compile(r"^(Physical|Override) density: (\d+)$", re.MULTILI
 _BATTERY_FIELD: Final = re.compile(r"^\s*(level|status|temperature): (-?\d+)\s*$", re.MULTILINE)
 # android.os.BatteryManager.BATTERY_STATUS_CHARGING
 _STATUS_CHARGING: Final = 2
+_HIERARCHY_END: Final = "</hierarchy>"
 
 
 class AdbParseError(DeviceFarmError):
@@ -167,3 +168,16 @@ def parse_font_scale(text: str) -> float:
         return float(value)
     except ValueError as err:
         raise AdbParseError(f"font_scale is {value!r}, expected a number or 'null'") from err
+
+
+def extract_ui_xml(text: str) -> str:
+    """Return the XML of a `uiautomator dump` printed to stdout, without its status line.
+
+    Raises:
+        AdbParseError: There is no closing `</hierarchy>`; uiautomator prints an error
+            instead when the screen has no accessible root.
+    """
+    end = text.find(_HIERARCHY_END)
+    if end == -1:
+        raise AdbParseError("uiautomator dump has no <hierarchy> element; the screen may be locked")
+    return text[: end + len(_HIERARCHY_END)]
