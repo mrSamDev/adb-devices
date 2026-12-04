@@ -517,3 +517,25 @@ async def test_host_paths_never_reach_the_stored_error(
     assert job.error_code == failure.code
     assert job.error_message is not None
     assert "/srv" not in job.error_message
+
+
+async def test_job_submitted_before_running_starts_is_built_once(
+    make_runner: Factory, store: JobStore, tmp_path: Path
+) -> None:
+    runner = make_runner()
+    job_id, _ = await runner.submit_build(job_request(tmp_path), "alice")
+    async with runner.running():
+        await runner.join()
+    assert (await store.get_job(job_id, "alice")).state is JobState.SUCCEEDED
+
+
+async def test_entering_running_twice_does_not_queue_a_job_twice(
+    make_runner: Factory, store: JobStore, tmp_path: Path
+) -> None:
+    runner = make_runner()
+    job_id, _ = await runner.submit_build(job_request(tmp_path), "alice")
+    async with runner.running():
+        pass
+    async with runner.running():
+        await runner.join()
+    assert (await store.get_job(job_id, "alice")).state is JobState.SUCCEEDED

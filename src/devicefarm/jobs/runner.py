@@ -251,6 +251,9 @@ class JobRunner:
                     worker.cancel()
 
     async def _requeue(self, queued: QueuedBuild) -> None:
+        if queued.job_id in self._requests:
+            # Submitted in this process (or by an earlier `running()`): already in the queue.
+            return
         try:
             request = _StoredRequest.model_validate_json(queued.payload_json).to_request()
         except ValidationError:
