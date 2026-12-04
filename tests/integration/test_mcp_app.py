@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from devicefarm.contracts.ids import JobId
 from tests.conftest import SAMPLE_PACKAGE, SERIALS
 from tests.integration.mcp_farm import SHA, McpFarm
 
@@ -143,3 +144,11 @@ async def test_release_still_frees_the_device_when_the_clear_fails(mcp_farm: Mcp
     mcp_farm.adb.phones[PIXEL].installed_packages.clear()
     released = await mcp_farm.ok("alice", "device.release", session_id=session_id)
     assert released == {"device_status": "available"}
+
+
+async def test_a_build_that_cannot_be_audited_is_cancelled(mcp_farm: McpFarm) -> None:
+    await mcp_farm.break_audit_log()
+    error = await mcp_farm.failed("alice", "app.build", source=SOURCE)
+    assert error["code"] == "audit_unavailable"
+    job = await mcp_farm.services.jobs.get_job(JobId("job-1"), "alice")
+    assert job.state.value == "cancelled"

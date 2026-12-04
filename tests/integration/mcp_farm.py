@@ -11,9 +11,10 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
+import aiosqlite
 import pytest
 from mcp import Client
-from mcp_types import CallToolResult, ImageContent, TextContent
+from mcp.types import CallToolResult, ImageContent, TextContent
 from PIL import Image
 
 from devicefarm.api.audit import AuditLog
@@ -87,6 +88,11 @@ class McpFarm:
         if caller not in self._servers:
             self._servers[caller] = create_mcp_server(self.services, caller)
         return self._servers[caller]
+
+    async def break_audit_log(self) -> None:
+        async with aiosqlite.connect(self.db_path) as conn:
+            await conn.execute("DROP TABLE audit_events")
+            await conn.commit()
 
     async def call(self, caller: str, tool: str, **arguments: Any) -> CallToolResult:
         async with Client(self.server_for(caller)) as client:

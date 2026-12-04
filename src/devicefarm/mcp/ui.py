@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Annotated, Final
 
 from mcp.server.mcpserver import Image
-from mcp_types import CallToolResult, TextContent
+from mcp.types import CallToolResult, TextContent
 from pydantic import Field, TypeAdapter
 
 from devicefarm.automation.selectors import Selector, find_nodes

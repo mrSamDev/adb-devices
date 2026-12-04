@@ -170,3 +170,21 @@ async def test_denied_attempts_are_audited_the_same_for_foreign_and_missing_sess
     ):
         rows = [tuple(row) for row in await cursor.fetchall()]
     assert rows == [("bob", "device.release.denied", '{"code": "session_not_found"}')] * 2
+
+
+async def test_an_expiry_sweep_restores_display_settings_too(mcp_farm: McpFarm) -> None:
+    session_id = await mcp_farm.reserve("alice")
+    await mcp_farm.ok("alice", "device.set_display", session_id=session_id, font_scale=1.5)
+    mcp_farm.clock.advance(timedelta(minutes=16))
+    assert await mcp_farm.services.leases.sweep_expired() == [session_id]
+    assert mcp_farm.adb.phones[PIXEL].display.font_scale == 1.0
+
+
+async def test_a_reservation_that_cannot_be_audited_is_undone(mcp_farm: McpFarm) -> None:
+    await mcp_farm.break_audit_log()
+    error = await mcp_farm.failed(
+        "alice", "device.reserve", strategy="explicit", device_id="dev-pixel_7"
+    )
+    assert error["code"] == "audit_unavailable"
+    devices = await mcp_farm.services.registry.list_devices()
+    assert {d.id: d.status.value for d in devices}["dev-pixel_7"] == "available"
