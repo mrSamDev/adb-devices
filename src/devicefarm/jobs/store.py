@@ -7,6 +7,7 @@ worker's finish can never resurrect or overwrite a terminal state.
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 from collections.abc import Collection
 from dataclasses import dataclass
@@ -281,20 +282,16 @@ class JobStore:
         token (and `~unowned`, from before ownership existed) must not get builds run for
         them, and anything `queued_builds` would skip must not stay queued forever.
         """
-        marks = ", ".join("?" for _ in callers)
-        # Only "?" placeholders are formatted in; every value is bound.
-        sql = (
-            "UPDATE jobs SET state = 'failed', finished_at = ?, "  # noqa: S608
-            "error_code = 'job_interrupted', "
-            "error_message = 'the farm restarted before this job finished; submit it again' "
-            "WHERE state = 'running' OR (state = 'queued' AND ("
-            "payload_json IS NULL OR kind != ? "
-            "OR NOT EXISTS (SELECT 1 FROM builds WHERE builds.job_id = jobs.id) "
-            f"OR owner NOT IN ({marks})))"
-        )
         async with self._write_lock:
             cursor = await self._conn.execute(
-                sql, (_utc_text(self._clock.now()), BUILD_KIND, *callers)
+                "UPDATE jobs SET state = 'failed', finished_at = ?, "
+                "error_code = 'job_interrupted', "
+                "error_message = 'the farm restarted before this job finished; submit it again' "
+                "WHERE state = 'running' OR (state = 'queued' AND ("
+                "payload_json IS NULL OR kind != ? "
+                "OR NOT EXISTS (SELECT 1 FROM builds WHERE builds.job_id = jobs.id) "
+                "OR owner NOT IN (SELECT value FROM json_each(?))))",
+                (_utc_text(self._clock.now()), BUILD_KIND, json.dumps(sorted(callers))),
             )
             await self._conn.commit()
             return cursor.rowcount

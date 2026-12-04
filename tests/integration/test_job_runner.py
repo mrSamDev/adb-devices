@@ -22,6 +22,7 @@ from devicefarm.jobs.runner import (
     CallerJobLimitError,
     JobQueueFullError,
     JobRunner,
+    RunnerAlreadyRunningError,
     RunnerSettings,
 )
 from devicefarm.jobs.store import BuildIdTakenError, JobNotFoundError, JobStore
@@ -562,13 +563,14 @@ async def test_job_whose_owner_has_no_token_any_more_is_failed_not_built(
 async def test_stored_request_outside_the_api_limits_is_failed_not_built(
     make_runner: Factory, store: JobStore, conn: aiosqlite.Connection, tmp_path: Path
 ) -> None:
-    first = make_runner()
-    ids = [(await first.submit_build(job_request(tmp_path), "alice"))[0] for _ in range(4)]
+    first = make_runner(max_queued=10)
+    ids = [(await first.submit_build(job_request(tmp_path), "alice"))[0] for _ in range(5)]
     bad = {
         ids[0]: ("timeout_seconds", "999999"),
         ids[1]: ("target_framework", '"net9.0; rm -rf /"'),
         ids[2]: ("project_file", '"../../etc/passwd"'),
         ids[3]: ("worktree", '"' + "w" * 5000 + '"'),
+        ids[4]: ("commit_sha", '"not-a-sha"'),
     }
     for job_id, (field, value) in bad.items():
         await conn.execute(
@@ -582,6 +584,7 @@ async def test_stored_request_outside_the_api_limits_is_failed_not_built(
         await restarted.join()
     for job_id in ids:
         assert await failed_with(store, job_id, "alice") == (JobState.FAILED, "job_interrupted")
+    assert list((tmp_path / "outputs").iterdir()) == []
 
 
 async def test_requeue_respects_a_lowered_per_caller_limit(
@@ -630,6 +633,61 @@ async def test_unreadable_stored_request_is_logged_without_its_content(
     assert record.exc_info is None
     assert record.job_id == job_id  # type: ignore[attr-defined]  # logging extra field
     assert record.error_count >= 1  # type: ignore[attr-defined]  # logging extra field
-    assert "framework" in record.fields  # type: ignore[attr-defined]  # logging extra field
+    assert "enum" in record.error_types  # type: ignore[attr-defined]  # logging extra field
     assert "/secret/tree" not in caplog.text
     assert "7" not in record.getMessage()
+
+
+async def test_second_running_while_the_first_is_active_is_refused_and_harms_nothing(
+    make_runner: Factory, store: JobStore, tmp_path: Path
+) -> None:
+    gate = GatedProvider()
+    runner = make_runner({Framework.PREBUILT: gate})
+    async with runner.running():
+        job_id, _ = await runner.submit_build(job_request(tmp_path), "alice")
+        await gate.started.get()
+        with pytest.raises(RunnerAlreadyRunningError) as err:
+            async with runner.running():
+                pass
+        assert "already running" in err.value.message
+        assert (await store.get_job(job_id, "alice")).state is JobState.RUNNING
+        gate.release.set()
+        await runner.join()
+    async with runner.running():
+        pass
+
+
+async def test_duplicate_enqueue_of_a_job_is_harmless(
+    make_runner: Factory, store: JobStore, tmp_path: Path
+) -> None:
+    runner = make_runner()
+    job_id, build_id = await runner.submit_build(job_request(tmp_path), "alice")
+    runner._enqueue(job_id, build_id, job_request(tmp_path), "alice")
+    assert runner.queued == 1
+    async with runner.running():
+        await runner.join()
+    assert (await store.get_job(job_id, "alice")).state is JobState.SUCCEEDED
+
+
+async def test_known_callers_must_be_valid_caller_names(tmp_path: Path) -> None:
+    with pytest.raises(ConfigInvalid, match="~unowned"):
+        RunnerSettings(
+            workers=1,
+            max_queued=1,
+            max_active_per_caller=1,
+            output_root=tmp_path,
+            known_callers=frozenset({"alice", "~unowned"}),
+            new_job_id=lambda: JobId("j"),
+            new_build_id=lambda: BuildId("b"),
+        )
+
+
+async def test_submit_outside_the_api_limits_is_a_config_error_not_a_crash(
+    make_runner: Factory, tmp_path: Path
+) -> None:
+    request = job_request(tmp_path)
+    too_long = BuildJobRequest(
+        request.framework, request.commit_sha, request.worktree, 999999, request.project_file
+    )
+    with pytest.raises(ConfigInvalid, match="timeout_seconds"):
+        await make_runner().submit_build(too_long, "alice")

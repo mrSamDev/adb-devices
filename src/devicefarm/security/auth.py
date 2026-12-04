@@ -20,7 +20,7 @@ MIN_TOKEN_CHARS: Final = 32
 _SCHEME: Final = "Bearer "
 # Names become job and session owners. A leading '~' is excluded because the database marks
 # jobs from before ownership existed as '~unowned'; no token may claim that identity.
-_CALLER_NAME: Final = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
+CALLER_NAME: Final = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 
 
 def _digest(token: str) -> bytes:
@@ -45,7 +45,7 @@ class BearerAuthenticator:
                 "at least one API token must be configured; refusing to run unauthenticated"
             )
         for name, secret in tokens.items():
-            if _CALLER_NAME.fullmatch(name) is None:
+            if CALLER_NAME.fullmatch(name) is None:
                 raise ConfigInvalid(
                     f"caller name {name!r} must match [a-z0-9][a-z0-9_.-]{{0,63}}; rename it",
                     {"caller": name},

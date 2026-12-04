@@ -24,11 +24,12 @@ from devicefarm.build.store import BuildStore
 from devicefarm.config import RepoPath
 from devicefarm.contracts.errors import BuildTimeout, ConfigInvalid, DeviceFarmError
 from devicefarm.contracts.ids import BuildId, JobId
-from devicefarm.contracts.models import BuildOutput, BuildRequest
+from devicefarm.contracts.models import BuildOutput, BuildRequest, CommitSha
 from devicefarm.contracts.protocols import BuildProvider
 from devicefarm.contracts.states import Framework, JobState
 from devicefarm.diagnostics.redaction import redact
 from devicefarm.jobs.store import BuildSubmission, JobStore, QueuedBuild
+from devicefarm.security.auth import CALLER_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +49,12 @@ class JobQueueFullError(DeviceFarmError):
     """Too many jobs are waiting; the caller can retry later."""
 
     code: ClassVar[str] = "job_queue_full"
+
+
+class RunnerAlreadyRunningError(DeviceFarmError):
+    """`running()` was entered while another `running()` block of the same runner is active."""
+
+    code: ClassVar[str] = "runner_already_running"
 
 
 class CallerJobLimitError(DeviceFarmError):
@@ -87,6 +94,13 @@ class RunnerSettings:
     new_build_id: Callable[[], BuildId]
 
     def __post_init__(self) -> None:
+        for name in self.known_callers:
+            if CALLER_NAME.fullmatch(name) is None:
+                raise ConfigInvalid(
+                    f"known caller {name!r} is not a valid caller name; use the names "
+                    "from the API token configuration",
+                    {"caller": name},
+                )
         if min(self.workers, self.max_queued, self.max_active_per_caller) < 1:
             raise ConfigInvalid(
                 "workers, max_queued and max_active_per_caller must be at least 1, got "
@@ -112,7 +126,7 @@ class _StoredRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     framework: Framework
-    commit_sha: str
+    commit_sha: CommitSha
     worktree: WorktreeText
     timeout_seconds: TimeoutSeconds
     project_file: ProjectFile | None
@@ -140,6 +154,17 @@ class _StoredRequest(BaseModel):
         )
 
 
+def _stored_json(request: BuildJobRequest) -> str:
+    try:
+        return _StoredRequest.of(request).model_dump_json()
+    except ValidationError as err:
+        fields = ", ".join(str(error["loc"][0]) for error in err.errors(include_input=False))
+        raise ConfigInvalid(
+            f"build request is outside the allowed limits ({fields}); correct it and resubmit",
+            {"fields": fields},
+        ) from err
+
+
 class JobRunner:
     """Accepts build jobs and runs them on a fixed number of workers."""
 
@@ -160,6 +185,7 @@ class JobRunner:
         self._owners: dict[JobId, str] = {}
         self._reserved_by: dict[str, int] = {}
         self._running: dict[JobId, asyncio.Task[None]] = {}
+        self._serving = False
 
     @property
     def queued(self) -> int:
@@ -196,6 +222,7 @@ class JobRunner:
         self._reserved += 1
         self._reserved_by[caller] = self._reserved_by.get(caller, 0) + 1
         try:
+            payload = _stored_json(request)
             job_id, build_id = self._settings.new_job_id(), self._settings.new_build_id()
             await self._store.submit_build(
                 BuildSubmission(
@@ -205,7 +232,7 @@ class JobRunner:
                     request.commit_sha,
                     request.worktree,
                     caller,
-                    _StoredRequest.of(request).model_dump_json(),
+                    payload,
                 )
             )
             self._enqueue(job_id, build_id, request, caller)
@@ -217,6 +244,8 @@ class JobRunner:
     def _enqueue(
         self, job_id: JobId, build_id: BuildId, request: BuildJobRequest, caller: str
     ) -> None:
+        if job_id in self._requests:
+            return
         self._requests[job_id] = (build_id, request, caller)
         self._owners[job_id] = caller
         self._queue.put_nowait(job_id)
@@ -249,7 +278,26 @@ class JobRunner:
 
         Jobs a previous process left running are failed and its queued jobs are put back
         in the queue first. On exit the workers are cancelled, which cancels their builds.
+
+        Raises:
+            RunnerAlreadyRunningError: Another `running()` block is active; a second one would
+                restart the queue under live jobs. Entering again after the first block has
+                exited is fine.
         """
+        if self._serving:
+            raise RunnerAlreadyRunningError(
+                "the job runner is already running; use the existing running() block "
+                "instead of entering a second one"
+            )
+        self._serving = True
+        try:
+            async with self._serve():
+                yield
+        finally:
+            self._serving = False
+
+    @asynccontextmanager
+    async def _serve(self) -> AsyncIterator[None]:
         await self._store.fail_unresumable(self._settings.known_callers)
         for queued in await self._store.queued_builds():
             await self._requeue(queued)
@@ -270,16 +318,13 @@ class JobRunner:
         try:
             request = _StoredRequest.model_validate_json(queued.payload_json).to_request()
         except ValidationError as err:
-            # No traceback and no input: the stored text includes the caller's host paths.
+            # No traceback, input or field names: stored text has host paths and unknown keys.
             logger.error(  # noqa: TRY400
                 "stored build request is unreadable",
                 extra={
                     "job_id": queued.job_id,
                     "error_count": err.error_count(),
-                    "fields": [
-                        ".".join(str(part) for part in error["loc"])
-                        for error in err.errors(include_input=False, include_url=False)
-                    ],
+                    "error_types": sorted({e["type"] for e in err.errors(include_input=False)}),
                 },
             )
             await self._fail_requeue(queued, "the stored request could not be read")
