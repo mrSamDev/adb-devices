@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import stat
 from pathlib import Path
 from typing import Final
 
@@ -63,3 +64,36 @@ def validate_build_id(build_id: BuildId) -> None:
             "build_id must be letters, digits, '_', '.', '-' and start with a letter or digit",
             {"field": "build_id", "build_id": build_id[:100]},
         )
+
+
+def require_private_root(path: Path, owner_uid: int) -> None:
+    """Require `path` to be owned by `owner_uid` and no ancestor to be writable by others.
+
+    A directory that another local user can write to lets them swap a path component
+    between our check and our use. Sticky world-writable ancestors such as `/tmp` pass
+    because the sticky bit stops other users renaming our entries.
+
+    Raises:
+        ConfigInvalid: `path` is not owned by `owner_uid`, or it or an ancestor is
+            group/other-writable (and not sticky) or owned by another non-root user.
+    """
+    resolved = path.resolve()
+    own = resolved.stat()
+    if own.st_uid != owner_uid:
+        raise ConfigInvalid(
+            f"{resolved} must be owned by the farm user (uid {owner_uid}); chown it",
+            {"path": str(resolved)},
+        )
+    for directory in (resolved, *resolved.parents):
+        info = directory.stat()
+        writable_by_others = info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        if writable_by_others and not info.st_mode & stat.S_ISVTX:
+            raise ConfigInvalid(
+                f"{directory} is group/other-writable; run chmod go-w on it",
+                {"path": str(resolved), "directory": str(directory)},
+            )
+        if info.st_uid not in (owner_uid, 0):
+            raise ConfigInvalid(
+                f"{directory} is owned by another user; fix ownership of {resolved}",
+                {"path": str(resolved), "directory": str(directory)},
+            )

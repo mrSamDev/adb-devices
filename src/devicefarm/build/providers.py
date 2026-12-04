@@ -3,19 +3,34 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from devicefarm.build.apk import aapt2_version, dump_badging, sha256_file
-from devicefarm.build.docker import ContainerLimits, ContainerSpec, run_container
+from devicefarm.build.apk import parse_badging, sha256_file
+from devicefarm.build.docker import (
+    ContainerLimits,
+    ContainerSpec,
+    Mount,
+    run_container,
+    validate_image,
+    validate_network,
+    validate_user,
+)
 from devicefarm.build.files import copy_regular, create_exclusive, read_regular, require_exact_files
-from devicefarm.build.paths import ensure_disjoint, resolve_within, validate_build_id
+from devicefarm.build.paths import (
+    ensure_disjoint,
+    require_private_root,
+    resolve_within,
+    validate_build_id,
+)
 from devicefarm.contracts.errors import BuildFailed, ConfigInvalid
 from devicefarm.contracts.models import BuildManifest, BuildOutput, BuildRequest
 from devicefarm.contracts.states import Framework
 
 APK_NAME = "app.apk"
 TOOLCHAIN_NAME = "toolchain.txt"
+_AAPT2_TIMEOUT_SECONDS = 60
 MAX_APK_BYTES = 1024 * 1024 * 1024
 MAX_TOOLCHAIN_BYTES = 64 * 1024
 
@@ -25,16 +40,25 @@ class BuildSettings:
     """Host configuration shared by every provider.
 
     `worktree_root` and `output_root` are the only places a request may point at;
-    `output_root` must not be inside a git worktree.
+    `output_root` must not be inside a git worktree. `gradle_network` is `none` unless
+    the operator created an `--internal` Docker network fronted by an egress proxy (see
+    `docker/gradle/README.md`); `enabled_plugins` names the entry points allowed to load.
     """
 
     worktree_root: Path
     output_root: Path
-    aapt2: Path
     docker_bin: str
     gradle_image: str
     container_user: str
     limits: ContainerLimits
+    gradle_network: str = "none"
+    https_proxy: str | None = None
+    enabled_plugins: frozenset[str] = frozenset({"prebuilt", "android-native"})
+
+    def __post_init__(self) -> None:
+        validate_image(self.gradle_image)
+        validate_user(self.container_user)
+        validate_network(self.gradle_network)
 
 
 def _confine(request: BuildRequest, settings: BuildSettings) -> tuple[Path, Path]:
@@ -54,6 +78,34 @@ def _log_path(request: BuildRequest, settings: BuildSettings) -> Path:
     return settings.output_root.resolve() / f"{request.build_id}.log"
 
 
+async def _aapt2(
+    request: BuildRequest, settings: BuildSettings, output_dir: Path, args: tuple[str, ...]
+) -> str:
+    """Run aapt2 inside the image, with no network and `/out` read-only.
+
+    The APK came from an untrusted build, so it is parsed by aapt2 in a sandbox, not on
+    the host.
+    """
+    spec = ContainerSpec(
+        name=f"devicefarm-aapt2-{request.build_id}",
+        build_id=request.build_id,
+        image=settings.gradle_image,
+        command=("aapt2", *args),
+        mounts=(Mount(output_dir, "/out", readonly=True),),
+        user=settings.container_user,
+        limits=settings.limits,
+        network="none",
+        timeout_seconds=_AAPT2_TIMEOUT_SECONDS,
+    )
+    run = await run_container(settings.docker_bin, spec)
+    if run.returncode != 0:
+        raise BuildFailed(
+            f"aapt2 {args[0]} failed on the APK; it is not a valid APK",
+            {"build_id": request.build_id, "exit_code": run.returncode},
+        )
+    return run.output.decode("utf-8", errors="replace")
+
+
 async def _manifest(
     request: BuildRequest,
     framework: Framework,
@@ -61,14 +113,16 @@ async def _manifest(
     settings: BuildSettings,
     toolchain: dict[str, str],
 ) -> BuildManifest:
-    identity = await dump_badging(settings.aapt2, apk)
+    output_dir = apk.parent
+    badging = await _aapt2(request, settings, output_dir, ("dump", "badging", f"/out/{apk.name}"))
+    version = await _aapt2(request, settings, output_dir, ("version",))
     return BuildManifest(
         build_id=request.build_id,
         commit_sha=request.commit_sha,
         framework=framework,
-        package_id=identity.package_id,
+        package_id=parse_badging(badging).package_id,
         apk_sha256=await sha256_file(apk),
-        toolchain={**toolchain, "aapt2": await aapt2_version(settings.aapt2)},
+        toolchain={**toolchain, "aapt2": (version.splitlines() or [""])[0].strip()[:100]},
     )
 
 
@@ -143,14 +197,19 @@ class AndroidNativeProvider:
             )
         project = resolve_within(worktree / (request.project_file or "."), worktree, "project_file")
         spec = ContainerSpec(
+            name=f"devicefarm-build-{request.build_id}",
             build_id=request.build_id,
             image=self._settings.gradle_image,
             command=("build-apk", f"/src/{project.relative_to(worktree)}"),
-            worktree=worktree,
-            output_dir=output_dir,
+            mounts=(
+                Mount(worktree, "/src", readonly=True),
+                Mount(output_dir, "/out", readonly=False),
+            ),
             user=self._settings.container_user,
             limits=self._settings.limits,
+            network=self._settings.gradle_network,
             timeout_seconds=request.timeout_seconds,
+            https_proxy=self._settings.https_proxy,
         )
         run = await run_container(self._settings.docker_bin, spec)
         log = _log_path(request, self._settings)
@@ -180,9 +239,17 @@ def _parse_toolchain(raw: bytes) -> dict[str, str]:
 
 def create_prebuilt(settings: BuildSettings) -> PrebuiltProvider:
     """Entry-point factory for the `prebuilt` provider."""
+    _check_roots(settings)
     return PrebuiltProvider(settings)
 
 
 def create_android_native(settings: BuildSettings) -> AndroidNativeProvider:
     """Entry-point factory for the `android-native` provider."""
+    _check_roots(settings)
     return AndroidNativeProvider(settings)
+
+
+def _check_roots(settings: BuildSettings) -> None:
+    uid = os.geteuid()
+    require_private_root(settings.worktree_root, uid)
+    require_private_root(settings.output_root, uid)

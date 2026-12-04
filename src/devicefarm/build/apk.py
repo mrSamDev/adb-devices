@@ -11,14 +11,12 @@ from typing import Final
 
 from pydantic import TypeAdapter, ValidationError
 
-from devicefarm.build.process import ProcessTimeout, run_process
 from devicefarm.contracts.errors import BuildFailed
 from devicefarm.contracts.models import PackageId
 
 _PACKAGE_LINE: Final = re.compile(r"^package: (?P<attrs>.+)$", re.MULTILINE)
 _ATTRIBUTE: Final = re.compile(r"(?P<key>[A-Za-z]+)='(?P<value>[^']*)'")
-_AAPT2_TIMEOUT_SECONDS: Final = 60
-_AAPT2_MAX_OUTPUT_BYTES: Final = 1024 * 1024
+_MAX_VERSION_NAME: Final = 100
 _PACKAGE_ID: Final = TypeAdapter(PackageId)
 
 
@@ -33,6 +31,8 @@ class ApkIdentity:
 
 def parse_badging(text: str) -> ApkIdentity:
     """Parse the `package:` line of `aapt2 dump badging` output.
+
+    The text comes from an untrusted APK, so `versionName` is length-capped.
 
     Raises:
         BuildFailed: There is no `package:` line, or its name or versionCode is missing
@@ -52,39 +52,8 @@ def parse_badging(text: str) -> ApkIdentity:
     return ApkIdentity(
         package_id=package_id,
         version_code=int(attrs["versionCode"]),
-        version_name=attrs.get("versionName"),
+        version_name=attrs["versionName"][:_MAX_VERSION_NAME] if "versionName" in attrs else None,
     )
-
-
-async def dump_badging(aapt2: Path, apk: Path) -> ApkIdentity:
-    """Run `aapt2 dump badging` on `apk` and parse its identity.
-
-    Raises:
-        BuildFailed: aapt2 rejected the file, timed out, or reported an invalid identity.
-    """
-    try:
-        result = await run_process(
-            [str(aapt2), "dump", "badging", str(apk)],
-            _AAPT2_TIMEOUT_SECONDS,
-            _AAPT2_MAX_OUTPUT_BYTES,
-        )
-    except ProcessTimeout as err:
-        raise BuildFailed("aapt2 timed out reading the APK", {"apk": str(apk)}) from err
-    if result.returncode != 0:
-        raise BuildFailed(
-            "aapt2 could not read the APK; it is not a valid APK",
-            {"apk": str(apk), "exit_code": result.returncode},
-        )
-    return parse_badging(result.output.decode("utf-8", errors="replace"))
-
-
-async def aapt2_version(aapt2: Path) -> str:
-    """Return the first line of `aapt2 version`, recorded in the manifest toolchain."""
-    result = await run_process([str(aapt2), "version"], _AAPT2_TIMEOUT_SECONDS, 4096)
-    first_line = result.output.decode("utf-8", errors="replace").splitlines()
-    if result.returncode != 0 or not first_line:
-        raise BuildFailed("aapt2 version failed; check the aapt2 path", {"aapt2": str(aapt2)})
-    return first_line[0].strip()
 
 
 def sha256_file_blocking(path: Path) -> str:

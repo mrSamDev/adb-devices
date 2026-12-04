@@ -1,6 +1,5 @@
 import hashlib
-import stat
-import sys
+import json
 from pathlib import Path
 
 import pytest
@@ -11,35 +10,34 @@ from devicefarm.build.providers import (
     AndroidNativeProvider,
     BuildSettings,
     PrebuiltProvider,
+    create_android_native,
 )
 from devicefarm.contracts.errors import BuildFailed, BuildTimeout, ConfigInvalid
 from devicefarm.contracts.ids import BuildId
 from devicefarm.contracts.models import BuildRequest
 from devicefarm.contracts.states import Framework
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("fake_docker")]
 
 BADGING = "package: name='com.example.sample' versionCode='7' versionName='1.0'\n"
 
 
-def settings_for(tmp_path: Path, docker: str = "docker") -> BuildSettings:
-    aapt2 = tmp_path / "aapt2"
-    aapt2.write_text(
-        f"#!{sys.executable}\nimport sys\n"
-        f"sys.stdout.write('AAPT2 9.9\\n' if sys.argv[1] == 'version' else {BADGING!r})\n"
-    )
-    aapt2.chmod(aapt2.stat().st_mode | stat.S_IXUSR)
+DIGEST = "example/gradle@sha256:" + "b" * 64
+
+
+def settings_for(tmp_path: Path, docker: str | None = None, **overrides: object) -> BuildSettings:
     for name in ("worktrees", "outputs"):
         (tmp_path / name).mkdir(exist_ok=True)
-    return BuildSettings(
-        worktree_root=tmp_path / "worktrees",
-        output_root=tmp_path / "outputs",
-        aapt2=aapt2,
-        docker_bin=docker,
-        gradle_image="example/gradle:pinned",
-        container_user="1000:1000",
-        limits=ContainerLimits(cpus=2, memory="4g", pids=256),
-    )
+        (tmp_path / name).chmod(0o700)
+    fields: dict[str, object] = {
+        "worktree_root": tmp_path / "worktrees",
+        "output_root": tmp_path / "outputs",
+        "docker_bin": docker or str(tmp_path / "bin" / "docker"),
+        "gradle_image": DIGEST,
+        "container_user": "1000:1000",
+        "limits": ContainerLimits(cpus=2, memory="4g", pids=256),
+    }
+    return BuildSettings(**(fields | overrides))  # type: ignore[arg-type]  # test override dict
 
 
 def request_for(tmp_path: Path, **overrides: object) -> BuildRequest:
@@ -216,3 +214,109 @@ async def test_prebuilt_failure_after_copy_removes_the_copied_apk(tmp_path: Path
     with pytest.raises(BuildFailed):
         await PrebuiltProvider(settings_for(tmp_path)).build(request)
     assert not (request.output_dir / "app.apk").exists()
+
+
+async def test_aapt2_runs_in_a_networkless_readonly_container(tmp_path: Path) -> None:
+    request = request_for(tmp_path, project_file="a.apk")
+    (request.worktree / "a.apk").write_bytes(b"apk")
+    await PrebuiltProvider(settings_for(tmp_path)).build(request)
+    creates = [json.loads(c) for c in (tmp_path / "docker.log").read_text().splitlines()]
+    aapt = [c for c in creates if c[0] == "create" and "aapt2" in c]
+    assert len(aapt) == 2
+    for argv in aapt:
+        assert {"--network=none", "--read-only", "--cap-drop=ALL"} <= set(argv)
+        assert f"--mount=type=bind,src={request.output_dir},dst=/out,readonly" in argv
+        assert not any("dst=/src" in a for a in argv)
+
+
+async def test_invalid_apk_per_aapt2_fails_and_removes_the_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_DOCKER_AAPT2", "fail")
+    request = request_for(tmp_path, project_file="a.apk")
+    (request.worktree / "a.apk").write_bytes(b"not an apk")
+    with pytest.raises(BuildFailed):
+        await PrebuiltProvider(settings_for(tmp_path)).build(request)
+    assert not (request.output_dir / "app.apk").exists()
+
+
+async def test_native_build_uses_the_operator_network_and_proxy(tmp_path: Path) -> None:
+    settings = settings_for(
+        tmp_path, gradle_network="df-internal", https_proxy="http://egress:3128"
+    )
+    await AndroidNativeProvider(settings).build(request_for(tmp_path))
+    log = [json.loads(c) for c in (tmp_path / "docker.log").read_text().splitlines()]
+    build = next(c for c in log if c[0] == "create" and "build-apk" in c)
+    assert "--network=df-internal" in build
+    assert "--env=HTTPS_PROXY=http://egress:3128" in build
+
+
+async def test_native_build_has_no_network_by_default(tmp_path: Path) -> None:
+    await AndroidNativeProvider(settings_for(tmp_path)).build(request_for(tmp_path))
+    log = [json.loads(c) for c in (tmp_path / "docker.log").read_text().splitlines()]
+    build = next(c for c in log if c[0] == "create" and "build-apk" in c)
+    assert "--network=none" in build
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("gradle_image", "gradle:8"),
+        ("container_user", "0:0"),
+        ("gradle_network", "host"),
+        ("gradle_network", "bridge"),
+        ("gradle_network", "container:x"),
+        ("gradle_network", ""),
+    ],
+)
+def test_unsafe_settings_are_rejected_at_construction(
+    tmp_path: Path, field: str, value: str
+) -> None:
+    with pytest.raises(ConfigInvalid):
+        settings_for(tmp_path, **{field: value})
+
+
+async def test_oversized_output_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("devicefarm.build.providers.MAX_APK_BYTES", 5)
+    with pytest.raises(BuildFailed):
+        await AndroidNativeProvider(settings_for(tmp_path)).build(request_for(tmp_path))
+
+
+class _FakeEntry:
+    def __init__(self, name: str, loaded: object) -> None:
+        self.name = name
+        self._loaded = loaded
+
+    def load(self) -> object:
+        if isinstance(self._loaded, BaseException):
+            raise self._loaded
+        return self._loaded
+
+
+def test_plugin_not_in_allowlist_is_never_loaded(tmp_path: Path) -> None:
+    boom = _FakeEntry("evil", ImportError("must not be imported"))
+    providers = discover_providers(settings_for(tmp_path), [boom])  # type: ignore[list-item]  # duck-typed entry
+    assert providers == {}
+
+
+@pytest.mark.parametrize(
+    "loaded",
+    [ImportError("no module"), AttributeError("no attr"), 42, lambda _s: object()],
+    ids=["import", "attribute", "not-callable", "not-a-provider"],
+)
+def test_broken_plugin_raises_config_invalid_naming_it(tmp_path: Path, loaded: object) -> None:
+    settings = settings_for(tmp_path, enabled_plugins=frozenset({"weird"}))
+    with pytest.raises(ConfigInvalid) as err:
+        discover_providers(settings, [_FakeEntry("weird", loaded)])  # type: ignore[list-item]  # duck-typed entry
+    assert err.value.details["plugin"] == "weird"
+
+
+@pytest.mark.parametrize("mode", [0o770, 0o707])
+def test_factory_rejects_roots_other_users_can_write(tmp_path: Path, mode: int) -> None:
+    settings = settings_for(tmp_path)
+    settings.output_root.chmod(mode)
+    with pytest.raises(ConfigInvalid) as err:
+        create_android_native(settings)
+    assert err.value.details["directory"] == str(settings.output_root)

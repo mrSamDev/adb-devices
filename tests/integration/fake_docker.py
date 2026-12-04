@@ -1,4 +1,4 @@
-"""Stand-in `docker` executable: records argv, can emit an APK, hang, or fail."""
+"""Stand-in `docker` executable: records argv, can emit an APK, hang, fail or plant links."""
 
 import json
 import os
@@ -7,18 +7,44 @@ import threading
 from pathlib import Path
 
 LOG = Path(os.environ["FAKE_DOCKER_LOG"])
+STATE = LOG.parent / "containers"
+STATE.mkdir(exist_ok=True)
 argv = sys.argv[1:]
 with LOG.open("a") as log:
     log.write(json.dumps(argv) + "\n")
-if argv[0] == "kill":
+verb = argv[0]
+if verb == "rm":
     sys.exit(0)
+if verb == "create":
+    if os.environ.get("FAKE_DOCKER_CREATE") == "fail":
+        sys.exit(125)
+    name = next(a for a in argv if a.startswith("--name=")).removeprefix("--name=")
+    (STATE / name).write_text(json.dumps(argv))
+    sys.exit(0)
+
+created = json.loads((STATE / argv[-1]).read_text())
+image_at = next(i for i, a in enumerate(created) if i > 0 and not a.startswith("-"))
+command = created[image_at + 1 :]
+mounts = [a for a in created if a.startswith("--mount=")]
+out = next(m for m in mounts if ",dst=/out" in m).split("src=")[1].split(",")[0]
+
+if command[:1] == ["aapt2"]:
+    if os.environ.get("FAKE_DOCKER_AAPT2") == "fail":
+        sys.exit(1)
+    if command[1] == "version":
+        sys.stdout.write("AAPT2 9.9\n")
+    else:
+        sys.stdout.write("package: name='com.example.sample' versionCode='7' versionName='1.0'\n")
+    sys.exit(0)
+
 mode = os.environ["FAKE_DOCKER_MODE"]
+if "FAKE_DOCKER_STARTED" in os.environ:
+    Path(os.environ["FAKE_DOCKER_STARTED"]).write_text("up")
 if mode == "hang":
     threading.Event().wait()
 if mode == "fail":
     sys.stdout.write("gradle exploded\n")
     sys.exit(1)
-out = next(a for a in argv if a.endswith(",dst=/out")).split("src=")[1].split(",")[0]
 plant = os.environ.get("FAKE_DOCKER_PLANT")
 target = os.environ.get("FAKE_DOCKER_TARGET", "")
 if plant == "log_symlink":

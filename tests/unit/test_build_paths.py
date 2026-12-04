@@ -1,8 +1,9 @@
+import os
 from pathlib import Path
 
 import pytest
 
-from devicefarm.build.paths import ensure_disjoint, resolve_within
+from devicefarm.build.paths import ensure_disjoint, require_private_root, resolve_within
 from devicefarm.contracts.errors import ConfigInvalid
 
 pytestmark = pytest.mark.unit
@@ -55,3 +56,25 @@ def test_overlapping_worktree_and_output_rejected(tmp_path: Path, inner_first: b
 
 def test_disjoint_paths_pass(tmp_path: Path) -> None:
     ensure_disjoint(tmp_path / "a", tmp_path / "b")
+
+
+def test_private_root_owned_by_caller_passes(tmp_path: Path) -> None:
+    tmp_path.chmod(0o700)
+    require_private_root(tmp_path, os.geteuid())
+
+
+def test_root_owned_by_someone_else_is_rejected(tmp_path: Path) -> None:
+    tmp_path.chmod(0o700)
+    with pytest.raises(ConfigInvalid):
+        require_private_root(tmp_path, os.geteuid() + 1)
+
+
+def test_group_writable_ancestor_is_rejected(tmp_path: Path) -> None:
+    parent = tmp_path / "parent"
+    root = parent / "root"
+    root.mkdir(parents=True)
+    root.chmod(0o700)
+    parent.chmod(0o770)
+    with pytest.raises(ConfigInvalid) as err:
+        require_private_root(root, os.geteuid())
+    assert err.value.details["directory"] == str(parent)

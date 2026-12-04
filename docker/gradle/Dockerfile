@@ -7,9 +7,9 @@ ARG ANDROID_CMDLINE_TOOLS_URL
 ARG ANDROID_CMDLINE_TOOLS_SHA256
 ARG ANDROID_PLATFORM=android-34
 ARG ANDROID_BUILD_TOOLS=34.0.0
-
 ENV ANDROID_HOME=/opt/android-sdk
 ENV ANDROID_SDK_ROOT=/opt/android-sdk
+ENV PATH="$PATH:/opt/android-sdk/build-tools/${ANDROID_BUILD_TOOLS}"
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -32,6 +32,7 @@ RUN curl -fsSL "$ANDROID_CMDLINE_TOOLS_URL" -o /tmp/tools.zip \
 COPY build-apk /usr/local/bin/build-apk
 RUN chmod 0755 /usr/local/bin/build-apk
 
+# aapt2 is on PATH because the farm also runs it here, with no network, to read APKs.
 # No signing keys are baked in; debug APKs are signed with Gradle's generated debug key.
 USER 1000:1000
 WORKDIR /work
