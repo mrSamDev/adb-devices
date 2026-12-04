@@ -1,0 +1,4 @@
+12-04 10:15:02.114  4120  4120 I ActivityManager: Start proc 4120:org.example.dfsample/u0a201 for top-activity
+12-04 10:15:03.871  4120  4120 E AndroidRuntime: FATAL EXCEPTION: main
+12-04 10:15:03.871  4120  4120 E AndroidRuntime: Process: org.example.dfsample, PID: 4120
+12-04 10:15:03.871  4120  4120 E AndroidRuntime: java.lang.IllegalStateException: synthetic crash

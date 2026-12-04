@@ -1,0 +1,6 @@
+List of devices attached
+SYNTHPIXEL0001         device usb:1-1 product:panther model:Pixel_7 device:panther transport_id:1
+192.168.50.21:37145    device product:a35xnsxx model:SM_A356E device:a35x transport_id:2
+SYNTHREDMI0001         unauthorized usb:1-2 transport_id:3
+192.168.50.22:40311    offline transport_id:4
+
