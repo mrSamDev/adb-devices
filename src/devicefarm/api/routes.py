@@ -27,7 +27,7 @@ from devicefarm.api.sessions import (
 )
 from devicefarm.app import HealthResponse
 from devicefarm.build.files import MAX_LOG_BYTES, read_regular
-from devicefarm.contracts.errors import DeviceFarmError
+from devicefarm.contracts.errors import ArtifactNotFound, DeviceFarmError
 from devicefarm.contracts.ids import ArtifactId, BuildId, JobId, SessionId
 from devicefarm.contracts.models import ArtifactRecord, Device, Lease
 from devicefarm.diagnostics.redaction import redact
@@ -256,7 +256,12 @@ async def _owned_artifact(
 ) -> ArtifactRecord:
     """An artifact belongs to whoever owns the build it is tied to."""
     record = await services.artifacts.record(artifact_id)
-    await services.jobs.get_build(record.meta.build_id, caller)
+    try:
+        await services.jobs.get_build(record.meta.build_id, caller)
+    except BuildNotFoundError as err:
+        raise ArtifactNotFound(
+            f"artifact {artifact_id} does not exist", {"artifact_id": artifact_id}
+        ) from err
     return record
 
 

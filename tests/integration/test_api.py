@@ -512,12 +512,17 @@ async def test_another_callers_job_build_log_and_artifacts_look_like_missing_one
         ("POST", "/jobs/job-1/cancel", "job_not_found"),
         ("GET", "/builds/build-1", "build_not_found"),
         ("GET", "/builds/build-1/log", "build_not_found"),
-        ("GET", f"/artifacts/{record.id}", "build_not_found"),
-        ("GET", f"/artifacts/{record.id}/content", "build_not_found"),
     ]
     for method, path, code in attempts:
         response = await farm.client.request(method, path, headers=farm.as_(BOB))
         assert (response.status_code, response.json()["error"]["code"]) == (404, code), path
+    for suffix in ("", "/content"):
+        theirs = await farm.client.get(f"/artifacts/{record.id}{suffix}", headers=farm.as_(BOB))
+        missing = await farm.client.get(f"/artifacts/art-9999{suffix}", headers=farm.as_(BOB))
+        assert (theirs.status_code, theirs.json()["error"]["code"]) == (404, "artifact_not_found")
+        assert theirs.json()["error"]["details"] == {"artifact_id": record.id}
+        assert missing.json()["error"]["details"] == {"artifact_id": "art-9999"}
+        assert "build-1" not in theirs.text
     assert await farm.rows("SELECT state FROM jobs") == [("running",)]
     mine = await farm.client.get("/jobs/job-1", headers=farm.as_(ALICE))
     assert mine.json()["state"] == "running"
