@@ -374,10 +374,10 @@ async def test_outputs_directory_writable_by_others_is_refused(
 async def test_token_mapping_changed_after_create_app_changes_nothing(
     tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
 ) -> None:
-    tokens = dict(TOKENS)
-    app, _ = build_app(ServerConfig(tokens=tokens, data_dir=tmp_path / "farm"), clock, fake_adb)
-    tokens["mallory"] = SecretStr("m" * 40)
-    del tokens["bob"]
+    cfg = config(tmp_path)
+    app, _ = build_app(cfg, clock, fake_adb)
+    cfg.tokens["mallory"] = SecretStr("m" * 40)  # the dict inside the frozen model is mutable
+    del cfg.tokens["bob"]
     async with serving(app) as client:
         mallory = await client.get("/health", headers=bearer("m" * 40))
         bob = await client.get("/health", headers=bearer(BOB))
