@@ -16,12 +16,17 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Final, Protocol
 
+import structlog
+
 from devicefarm.contracts.errors import AdbCommandFailed, AdbTimeout
 from devicefarm.contracts.ids import AdbSerial
+
+_log = structlog.get_logger()
 
 # Screencaps and logcat dumps are the largest legitimate outputs.
 DEFAULT_MAX_STDOUT_BYTES: Final = 32 * 1024 * 1024
 DEFAULT_MAX_STDERR_BYTES: Final = 64 * 1024
+REAP_TIMEOUT_SECONDS: Final = 2.0
 _ERROR_STDERR_CHARS: Final = 300
 _READ_CHUNK_BYTES: Final = 64 * 1024
 # A leading letter or digit keeps a serial from being read as an adb flag; the rest covers
@@ -177,16 +182,25 @@ async def _read_truncated(stream: asyncio.StreamReader, limit: int) -> bytes:
 
 
 async def _kill_group(process: asyncio.subprocess.Process) -> None:
-    """Kill the group and reap it.
+    """Kill the group, reap it, and always close the pipes.
 
     The pipes are drained because asyncio's `wait()` only returns once both pipes hit EOF,
-    and a reader that was cancelled leaves its pipe paused.
+    and a reader that was cancelled leaves its pipe paused. A descendant that left the
+    group (its own session) can hold a pipe open forever, so the drain is bounded and the
+    transport is closed regardless.
     """
-    if process.returncode is not None:
-        return
-    os.killpg(process.pid, signal.SIGKILL)
-    async with asyncio.TaskGroup() as group:
-        group.create_task(process.wait())
-        for stream in (process.stdout, process.stderr):
-            if stream is not None:
-                group.create_task(_read_truncated(stream, 0))
+    try:
+        if process.returncode is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            try:
+                async with asyncio.timeout(REAP_TIMEOUT_SECONDS):
+                    async with asyncio.TaskGroup() as group:
+                        group.create_task(process.wait())
+                        for stream in (process.stdout, process.stderr):
+                            if stream is not None:
+                                group.create_task(_read_truncated(stream, 0))
+            except TimeoutError:
+                _log.warning("adb_pipe_held_open", pid=process.pid)
+    finally:
+        # asyncio has no public call that closes a subprocess's pipe transports.
+        process._transport.close()  # type: ignore[attr-defined]  # private, see above

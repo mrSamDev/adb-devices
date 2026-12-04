@@ -119,3 +119,19 @@ def test_allowlist_has_no_raw_passthrough() -> None:
         "uninstall",
         "logcat",
     }
+
+
+async def test_child_in_another_session_holding_stdout_cannot_hang_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("devicefarm.adb.runner.REAP_TIMEOUT_SECONDS", 0.3)
+    pid_file = tmp_path / "escaped.pid"
+    body = f"setsid sh -c 'echo $$ > {pid_file}; exec sleep 60' &\nsleep 60\n"
+    runner = SubprocessRunner(script(tmp_path, body))
+    try:
+        async with asyncio.timeout(5):
+            with pytest.raises(AdbTimeout):
+                await runner.run(AdbCommand(AdbOperation.DEVICES, timeout_seconds=1))
+    finally:
+        if pid_file.exists():
+            os.kill(int(pid_file.read_text()), 9)
