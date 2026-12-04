@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,7 +24,6 @@ from devicefarm.contracts.protocols import Clock
 from devicefarm.contracts.states import Framework, JobState
 
 BUILD_KIND: Final = "build"
-UNOWNED: Final = "~unowned"
 _TERMINAL: Final = (
     JobState.SUCCEEDED,
     JobState.FAILED,
@@ -273,20 +273,28 @@ class JobStore:
             await self._conn.commit()
             return cursor.rowcount == 1
 
-    async def fail_unresumable(self) -> int:
+    async def fail_unresumable(self, callers: Collection[str]) -> int:
         """End jobs a previous process cannot resume; return how many.
 
-        Running jobs lost their build. Queued jobs without a stored request, or from before
-        ownership existed (`~unowned`), have no caller to run them for.
+        Running jobs lost their build. A queued job is failed unless it has a stored request,
+        a build row, kind `build` and an owner in `callers`: owners that no longer hold a
+        token (and `~unowned`, from before ownership existed) must not get builds run for
+        them, and anything `queued_builds` would skip must not stay queued forever.
         """
+        marks = ", ".join("?" for _ in callers)
+        # Only "?" placeholders are formatted in; every value is bound.
+        sql = (
+            "UPDATE jobs SET state = 'failed', finished_at = ?, "  # noqa: S608
+            "error_code = 'job_interrupted', "
+            "error_message = 'the farm restarted before this job finished; submit it again' "
+            "WHERE state = 'running' OR (state = 'queued' AND ("
+            "payload_json IS NULL OR kind != ? "
+            "OR NOT EXISTS (SELECT 1 FROM builds WHERE builds.job_id = jobs.id) "
+            f"OR owner NOT IN ({marks})))"
+        )
         async with self._write_lock:
             cursor = await self._conn.execute(
-                "UPDATE jobs SET state = 'failed', finished_at = ?, "
-                "error_code = 'job_interrupted', "
-                "error_message = 'the farm restarted before this job finished; submit it again' "
-                "WHERE state = 'running' "
-                "OR (state = 'queued' AND (payload_json IS NULL OR owner = ?))",
-                (_utc_text(self._clock.now()), UNOWNED),
+                sql, (_utc_text(self._clock.now()), BUILD_KIND, *callers)
             )
             await self._conn.commit()
             return cursor.rowcount
@@ -299,8 +307,8 @@ class JobStore:
                 "SELECT jobs.id, builds.id, jobs.owner, jobs.payload_json FROM jobs "
                 "JOIN builds ON builds.job_id = jobs.id "
                 "WHERE jobs.state = 'queued' AND jobs.payload_json IS NOT NULL "
-                "AND jobs.owner != ? ORDER BY jobs.created_at, jobs.rowid",
-                (UNOWNED,),
+                "AND jobs.kind = ? ORDER BY jobs.created_at, jobs.rowid",
+                (BUILD_KIND,),
             ) as cursor,
         ):
             rows = await cursor.fetchall()

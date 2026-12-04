@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Final, Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from devicefarm.config import RepoPath
 from devicefarm.contracts.ids import BuildId, DeviceId, JobId, SessionId
 from devicefarm.contracts.models import BuildManifest, CommitSha, Lease
 from devicefarm.contracts.states import DeviceStatus, Framework
+from devicefarm.jobs.runner import ProjectFile, TargetFramework, TimeoutSeconds, WorktreeText
 from devicefarm.jobs.store import JobRecord
 from devicefarm.scheduling.selection import DeviceCriteria
-
-MAX_BUILD_TIMEOUT_SECONDS: Final = 3600
 
 
 class _Body(BaseModel):
@@ -55,10 +53,10 @@ class BuildSubmitRequest(_Body):
 
     framework: Framework
     commit_sha: CommitSha
-    worktree: str = Field(min_length=1, max_length=4096)
-    timeout_seconds: int = Field(gt=0, le=MAX_BUILD_TIMEOUT_SECONDS)
-    project_file: Annotated[RepoPath, Field(max_length=512)] | None = None
-    target_framework: str | None = Field(default=None, pattern=r"^[A-Za-z0-9.\-]{1,64}$")
+    worktree: WorktreeText
+    timeout_seconds: TimeoutSeconds
+    project_file: ProjectFile | None = None
+    target_framework: TargetFramework | None = None
 
 
 class JobAccepted(_Body):

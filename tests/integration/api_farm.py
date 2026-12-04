@@ -108,6 +108,7 @@ async def farm(
             workers=1,
             max_queued=3,
             max_active_per_caller=3,
+            known_callers=frozenset({"alice", "bob"}),
             output_root=tmp_path / "outputs",
             new_job_id=lambda: JobId(f"job-{next(job_counter)}"),
             new_build_id=lambda: BuildId(f"build-{next(build_counter)}"),

@@ -180,7 +180,7 @@ async def test_restart_fails_running_jobs_and_keeps_queued_ones_with_a_payload(
     await store.claim(JobId("job-2"))
     await store.claim(JobId("job-3"))
     await store.finish(JobId("job-3"), JobState.SUCCEEDED)
-    assert await store.fail_unresumable() == 1
+    assert await store.fail_unresumable({OWNER}) == 1
     states = [(await store.get_job(JobId(f"job-{n}"), OWNER)) for n in (1, 2, 3)]
     assert [job.state for job in states] == [
         JobState.QUEUED,
@@ -201,7 +201,7 @@ async def test_legacy_and_payloadless_queued_jobs_fail_on_restart(
     await store.submit_build(submission(2))
     await conn.execute("UPDATE jobs SET payload_json = NULL WHERE id = 'job-2'")
     await conn.commit()
-    assert await store.fail_unresumable() == 2
+    assert await store.fail_unresumable({OWNER}) == 2
     assert await store.queued_builds() == []
     async with conn.execute("SELECT state, error_code FROM jobs ORDER BY id") as cur:
         assert await cur.fetchall() == [("failed", "job_interrupted")] * 2
@@ -262,3 +262,40 @@ async def test_finish_refuses_a_non_terminal_state(store: JobStore) -> None:
         await store.finish(JobId("job-1"), JobState.QUEUED)
     assert err.value.details["state"] == "queued"
     assert (await store.get_job(JobId("job-1"), OWNER)).state is JobState.RUNNING
+
+
+async def test_restart_fails_jobs_whose_owner_has_no_token_any_more(
+    store: JobStore, conn: aiosqlite.Connection
+) -> None:
+    await store.submit_build(submission(1))
+    await conn.execute("UPDATE jobs SET owner = 'mallory' WHERE id = 'job-1'")
+    await store.submit_build(submission(2))
+    await conn.commit()
+    assert await store.fail_unresumable({OWNER, "carol"}) == 1
+    assert [q.job_id for q in await store.queued_builds()] == [JobId("job-2")]
+    async with conn.execute("SELECT state, error_code FROM jobs WHERE id = 'job-1'") as cur:
+        assert await cur.fetchall() == [("failed", "job_interrupted")]
+
+
+async def test_restart_with_no_known_callers_fails_every_queued_job(store: JobStore) -> None:
+    await store.submit_build(submission(1))
+    assert await store.fail_unresumable(set()) == 1
+
+
+async def test_queued_jobs_that_cannot_be_requeued_are_failed_not_left_queued(
+    store: JobStore, conn: aiosqlite.Connection
+) -> None:
+    await store.submit_build(submission(1))
+    await conn.execute("DELETE FROM builds WHERE job_id = 'job-1'")
+    await store.submit_build(submission(2))
+    await conn.execute("UPDATE jobs SET kind = 'scenario' WHERE id = 'job-2'")
+    await store.submit_build(submission(3))
+    await conn.commit()
+    assert await store.fail_unresumable({OWNER}) == 2
+    assert [q.job_id for q in await store.queued_builds()] == [JobId("job-3")]
+    async with conn.execute("SELECT id, state FROM jobs ORDER BY id") as cur:
+        assert await cur.fetchall() == [
+            ("job-1", "failed"),
+            ("job-2", "failed"),
+            ("job-3", "queued"),
+        ]

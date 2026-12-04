@@ -107,6 +107,7 @@ def make_runner(store: JobStore, tmp_path: Path) -> Factory:
         workers: int = 1,
         max_queued: int = 4,
         per_caller: int = 100,
+        callers: frozenset[str] = frozenset({"alice", "bob"}),
         build_ids: Callable[[], BuildId] | None = None,
         job_store: JobStore | None = None,
         build_store: BuildStore | None = None,
@@ -121,6 +122,7 @@ def make_runner(store: JobStore, tmp_path: Path) -> Factory:
                 workers=workers,
                 max_queued=max_queued,
                 max_active_per_caller=per_caller,
+                known_callers=callers,
                 output_root=tmp_path / "outputs",
                 new_job_id=lambda: JobId(f"job-{next(job_counter)}"),
                 new_build_id=build_ids or (lambda: BuildId(f"build-{next(build_counter)}")),
@@ -539,3 +541,95 @@ async def test_entering_running_twice_does_not_queue_a_job_twice(
     async with runner.running():
         await runner.join()
     assert (await store.get_job(job_id, "alice")).state is JobState.SUCCEEDED
+
+
+async def failed_with(store: JobStore, job_id: JobId, caller: str) -> tuple[JobState, str | None]:
+    job = await store.get_job(job_id, caller)
+    return job.state, job.error_code
+
+
+async def test_job_whose_owner_has_no_token_any_more_is_failed_not_built(
+    make_runner: Factory, store: JobStore, tmp_path: Path
+) -> None:
+    job_id, _ = await make_runner().submit_build(job_request(tmp_path), "alice")
+    restarted = make_runner(callers=frozenset({"bob"}))
+    async with restarted.running():
+        await restarted.join()
+    assert await failed_with(store, job_id, "alice") == (JobState.FAILED, "job_interrupted")
+    assert not (tmp_path / "outputs" / "build-1").exists()
+
+
+async def test_stored_request_outside_the_api_limits_is_failed_not_built(
+    make_runner: Factory, store: JobStore, conn: aiosqlite.Connection, tmp_path: Path
+) -> None:
+    first = make_runner()
+    ids = [(await first.submit_build(job_request(tmp_path), "alice"))[0] for _ in range(4)]
+    bad = {
+        ids[0]: ("timeout_seconds", "999999"),
+        ids[1]: ("target_framework", '"net9.0; rm -rf /"'),
+        ids[2]: ("project_file", '"../../etc/passwd"'),
+        ids[3]: ("worktree", '"' + "w" * 5000 + '"'),
+    }
+    for job_id, (field, value) in bad.items():
+        await conn.execute(
+            f"UPDATE jobs SET payload_json = json_set(payload_json, '$.{field}', json(?)) "  # noqa: S608
+            "WHERE id = ?",
+            (value, job_id),
+        )
+    await conn.commit()
+    restarted = make_runner()
+    async with restarted.running():
+        await restarted.join()
+    for job_id in ids:
+        assert await failed_with(store, job_id, "alice") == (JobState.FAILED, "job_interrupted")
+
+
+async def test_requeue_respects_a_lowered_per_caller_limit(
+    make_runner: Factory, store: JobStore, tmp_path: Path
+) -> None:
+    first = make_runner()
+    one, _ = await first.submit_build(job_request(tmp_path), "alice")
+    two, _ = await first.submit_build(job_request(tmp_path), "alice")
+    restarted = make_runner(per_caller=1)
+    async with restarted.running():
+        await restarted.join()
+    assert await failed_with(store, one, "alice") == (JobState.SUCCEEDED, None)
+    assert await failed_with(store, two, "alice") == (JobState.FAILED, "job_interrupted")
+
+
+async def test_requeue_fails_a_job_whose_provider_is_no_longer_installed(
+    make_runner: Factory, store: JobStore, tmp_path: Path
+) -> None:
+    first = make_runner()
+    job_id, _ = await first.submit_build(job_request(tmp_path), "alice")
+    restarted = make_runner({Framework.FLUTTER: fake_provider()})
+    async with restarted.running():
+        await restarted.join()
+    assert await failed_with(store, job_id, "alice") == (JobState.FAILED, "job_interrupted")
+
+
+async def test_unreadable_stored_request_is_logged_without_its_content(
+    make_runner: Factory,
+    conn: aiosqlite.Connection,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    first = make_runner()
+    job_id, _ = await first.submit_build(job_request(tmp_path), "alice")
+    await conn.execute(
+        'UPDATE jobs SET payload_json = \'{"framework": 7, "worktree": "/secret/tree"}\' '
+        "WHERE id = ?",
+        (job_id,),
+    )
+    await conn.commit()
+    restarted = make_runner()
+    with caplog.at_level("ERROR"):
+        async with restarted.running():
+            pass
+    (record,) = [r for r in caplog.records if r.name == "devicefarm.jobs.runner"]
+    assert record.exc_info is None
+    assert record.job_id == job_id  # type: ignore[attr-defined]  # logging extra field
+    assert record.error_count >= 1  # type: ignore[attr-defined]  # logging extra field
+    assert "framework" in record.fields  # type: ignore[attr-defined]  # logging extra field
+    assert "/secret/tree" not in caplog.text
+    assert "7" not in record.getMessage()

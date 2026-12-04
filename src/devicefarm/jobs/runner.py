@@ -16,11 +16,12 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar, Final
+from typing import Annotated, ClassVar, Final
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from devicefarm.build.store import BuildStore
+from devicefarm.config import RepoPath
 from devicefarm.contracts.errors import BuildTimeout, ConfigInvalid, DeviceFarmError
 from devicefarm.contracts.ids import BuildId, JobId
 from devicefarm.contracts.models import BuildOutput, BuildRequest
@@ -30,6 +31,14 @@ from devicefarm.diagnostics.redaction import redact
 from devicefarm.jobs.store import BuildSubmission, JobStore, QueuedBuild
 
 logger = logging.getLogger(__name__)
+
+MAX_BUILD_TIMEOUT_SECONDS: Final = 3600
+# Shared by the API request and the stored copy of it, so a replayed row is held to the same
+# limits as a fresh request.
+TimeoutSeconds = Annotated[int, Field(gt=0, le=MAX_BUILD_TIMEOUT_SECONDS)]
+WorktreeText = Annotated[str, Field(min_length=1, max_length=4096)]
+ProjectFile = Annotated[RepoPath, Field(max_length=512)]
+TargetFramework = Annotated[str, Field(pattern=r"^[A-Za-z0-9.\-]{1,64}$")]
 
 _INTERNAL_ERROR: Final = "internal_error"
 _INTERRUPTED: Final = "job_interrupted"
@@ -62,6 +71,9 @@ def _remove_build_dir(directory: Path) -> None:
 class RunnerSettings:
     """`workers` bounds concurrent builds, `max_queued` bounds the jobs waiting for one.
 
+    `known_callers` are the names that hold a token now; after a restart, queued jobs of any
+    other owner are failed instead of re-queued. Re-queued jobs are not held to `max_queued`.
+
     Each build writes to `<output_root>/<build_id>`; the ID factories must not repeat
     (the store refuses a repeated build ID, but the job is then lost to the caller).
     """
@@ -70,6 +82,7 @@ class RunnerSettings:
     max_queued: int
     max_active_per_caller: int
     output_root: Path
+    known_callers: frozenset[str]
     new_job_id: Callable[[], JobId]
     new_build_id: Callable[[], BuildId]
 
@@ -100,10 +113,10 @@ class _StoredRequest(BaseModel):
 
     framework: Framework
     commit_sha: str
-    worktree: str
-    timeout_seconds: int
-    project_file: str | None
-    target_framework: str | None
+    worktree: WorktreeText
+    timeout_seconds: TimeoutSeconds
+    project_file: ProjectFile | None
+    target_framework: TargetFramework | None
 
     @classmethod
     def of(cls, request: BuildJobRequest) -> _StoredRequest:
@@ -237,7 +250,7 @@ class JobRunner:
         Jobs a previous process left running are failed and its queued jobs are put back
         in the queue first. On exit the workers are cancelled, which cancels their builds.
         """
-        await self._store.fail_unresumable()
+        await self._store.fail_unresumable(self._settings.known_callers)
         for queued in await self._store.queued_builds():
             await self._requeue(queued)
         workers: deque[asyncio.Task[None]] = deque()
@@ -256,17 +269,34 @@ class JobRunner:
             return
         try:
             request = _StoredRequest.model_validate_json(queued.payload_json).to_request()
-        except ValidationError:
-            logger.exception("stored build request is unreadable", extra={"job_id": queued.job_id})
-            if await self._store.claim(queued.job_id):
-                await self._store.finish(
-                    queued.job_id,
-                    JobState.FAILED,
-                    _INTERRUPTED,
-                    "the stored request could not be read; submit it again",
-                )
+        except ValidationError as err:
+            # No traceback and no input: the stored text includes the caller's host paths.
+            logger.error(  # noqa: TRY400
+                "stored build request is unreadable",
+                extra={
+                    "job_id": queued.job_id,
+                    "error_count": err.error_count(),
+                    "fields": [
+                        ".".join(str(part) for part in error["loc"])
+                        for error in err.errors(include_input=False, include_url=False)
+                    ],
+                },
+            )
+            await self._fail_requeue(queued, "the stored request could not be read")
+            return
+        if request.framework not in self._providers:
+            await self._fail_requeue(queued, f"no build provider for {request.framework} now")
+            return
+        if self._active_for(queued.owner) >= self._settings.max_active_per_caller:
+            await self._fail_requeue(queued, "the caller's job limit was lowered")
             return
         self._enqueue(queued.job_id, queued.build_id, request, queued.owner)
+
+    async def _fail_requeue(self, queued: QueuedBuild, reason: str) -> None:
+        if await self._store.claim(queued.job_id):
+            await self._store.finish(
+                queued.job_id, JobState.FAILED, _INTERRUPTED, f"{reason}; submit it again"
+            )
 
     async def _work(self) -> None:
         while True:
