@@ -14,17 +14,27 @@ from devicefarm.contracts.ids import AdbSerial
 
 pytestmark = pytest.mark.integration
 
+TIMEOUT_AFTER_SPAWN = 5
+
 
 def runner_for(path: Path, **kwargs: int) -> SubprocessRunner:
     return SubprocessRunner(path, environ={"PATH": os.environ["PATH"]}, **kwargs)
 
 
 def is_running(pid: int) -> bool:
-    """True unless the process is gone or an unreaped zombie (killed but not yet collected)."""
+    """True unless the process is gone or an unreaped zombie (killed but not yet collected).
+
+    `/proc` exists only on Linux; elsewhere signal 0 is the liveness probe, so the check
+    still means something on a developer's Mac.
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
     try:
         state = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0]
     except FileNotFoundError:
-        return False
+        return True
     return state != "Z"
 
 
@@ -68,10 +78,14 @@ async def test_nonzero_exit_raises_with_stderr_and_operation(tmp_path: Path) -> 
 
 async def test_timeout_kills_the_whole_process_group(tmp_path: Path) -> None:
     pid_file = tmp_path / "child.pid"
-    runner = runner_for(script(tmp_path, f"sleep 60 &\necho $! > {pid_file}\nwait\n"))
+    # The timeout runs from spawn, so it must outlast a script start on a loaded host or the
+    # pid is never written. The rename publishes the pid whole; `>` is visible while empty.
+    body = f"sleep 60 &\necho $! > {pid_file}.tmp\nmv {pid_file}.tmp {pid_file}\nwait\n"
+    runner = runner_for(script(tmp_path, body))
     with pytest.raises(AdbTimeout) as err:
-        await runner.run(AdbCommand(AdbOperation.DEVICES, timeout_seconds=1))
+        await runner.run(AdbCommand(AdbOperation.DEVICES, timeout_seconds=TIMEOUT_AFTER_SPAWN))
     assert err.value.details["operation"] == "devices"
+    assert pid_file.exists(), "adb timed out before the script started; raise the timeout"
     assert await dies_soon(int(pid_file.read_text()))
 
 
