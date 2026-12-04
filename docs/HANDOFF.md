@@ -8,7 +8,7 @@ Both branches below went into `main` ahead of review so there is one starting po
 
 ### WP09 REST API, jobs, auth — needs the ownership round and a review
 
-Worktree `../df-wp09`, branch `wp/09-rest-api` (already in `main`; start new work from `main`, not from that branch).
+No worktree or branch exists for it any more (the old `wp/09-rest-api` branch was merged and deleted). Create `../df-wp09` on a new branch `wp/09-ownership` off `main` when you start.
 - In `main` and fixed: request body bound, per-caller job cap, no build kept for a cancelled job, host paths kept out of job errors, audit before acting.
 - Fixes from the first security review not confirmed done (check each in code): `IntegrityError` narrowing in `jobs/store.py`; wrong docstrings (`api/routes.py` ~326 cancel order, `api/schemas.py` ~51 worktree confinement); sha256 comparison of tokens so the compare is length independent; unlocked reads in `get_job`/`get_build` and bare `asyncio.create_task` in `runner.py`; bare `ValueError` in `finish()`; `target_framework` pattern and `max_length` on string fields.
 - Ownership round (decision made: per-caller ownership). Migration 3 already added `jobs.owner` (default `~unowned`), `jobs.payload_json` and index `jobs_by_owner`; there is deliberately no `builds.owner`.
@@ -61,6 +61,7 @@ Worktree `../df-wp09`, branch `wp/09-rest-api` (already in `main`; start new wor
 
 ## 5. Resume
 
-1. Start WP09's ownership round from `main` in `../df-wp09` (new branch off `main`, since `wp/09-rest-api` is merged). WP08 can start in parallel.
+0. Repo state: one worktree (`adb-devices`, on `main`), no other local branches, no stashes. The old worktrees `df-arch`, `df-wp02` to `df-wp10` and all merged WP and architect branches were removed after checking they were clean and fully in `main`. Each new worktree needs its own `uv sync --all-extras`.
+1. Create worktrees off `main`: `git worktree add ../df-wp09 -b wp/09-ownership main` for the WP09 ownership round, and `git worktree add ../df-wp08 -b wp/08-mcp-server main` for WP08 (it can run in parallel). Check the branch name against `.devicefarm-ownership.json` before starting; the hook accepts only `wp/NN-*` and `architect/*`.
 2. Per WP: builder in its own worktree, then reviewer plus security reviewer in parallel, one combined fix list, narrow delta review, you merge.
 3. Agents cannot run merges or edit on `main`. Create a branch for any doc edit, then fast-forward `main` yourself after the gate.
