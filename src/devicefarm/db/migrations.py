@@ -1,0 +1,118 @@
+"""Versioned schema. Append new migrations; never edit an applied one.
+
+CHECK lists mirror the StrEnums in `devicefarm.contracts.states`; a test keeps them equal.
+Timestamps are ISO-8601 UTC text.
+"""
+
+from __future__ import annotations
+
+from typing import Final
+
+V1_INITIAL: Final = """
+CREATE TABLE devices (
+    id TEXT PRIMARY KEY,
+    hardware_serial TEXT NOT NULL UNIQUE,
+    adb_serial TEXT NOT NULL,
+    model TEXT NOT NULL,
+    manufacturer TEXT NOT NULL,
+    api_level INTEGER NOT NULL,
+    abi TEXT NOT NULL,
+    status TEXT NOT NULL
+        CHECK (status IN ('available', 'leased', 'offline', 'unauthorized', 'maintenance')),
+    health TEXT NOT NULL CHECK (health IN ('healthy', 'degraded', 'unhealthy')),
+    lease_id TEXT,
+    lease_expires_at TEXT,
+    last_seen_at TEXT NOT NULL,
+    CHECK ((lease_id IS NULL) = (lease_expires_at IS NULL))
+);
+
+CREATE TABLE device_observations (
+    id INTEGER PRIMARY KEY,
+    device_id TEXT NOT NULL REFERENCES devices (id),
+    observed_at TEXT NOT NULL,
+    adb_serial TEXT NOT NULL,
+    adb_state TEXT NOT NULL CHECK (adb_state IN ('device', 'offline', 'unauthorized')),
+    health TEXT NOT NULL CHECK (health IN ('healthy', 'degraded', 'unhealthy')),
+    battery_level INTEGER CHECK (battery_level BETWEEN 0 AND 100)
+);
+CREATE INDEX device_observations_by_device ON device_observations (device_id, observed_at);
+
+CREATE TABLE sessions (
+    id TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL REFERENCES devices (id),
+    owner TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('active', 'released', 'expired')),
+    created_at TEXT NOT NULL,
+    heartbeat_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    ended_at TEXT,
+    font_scale REAL,
+    density INTEGER,
+    resolution TEXT
+);
+CREATE INDEX sessions_by_state ON sessions (state, expires_at);
+
+CREATE TABLE jobs (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    state TEXT NOT NULL
+        CHECK (state IN ('queued', 'running', 'succeeded', 'failed', 'cancelled', 'timed_out')),
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    error_code TEXT,
+    error_message TEXT
+);
+CREATE INDEX jobs_by_state ON jobs (state, created_at);
+
+CREATE TABLE builds (
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL UNIQUE REFERENCES jobs (id),
+    framework TEXT NOT NULL
+        CHECK (framework IN ('maui', 'android-native', 'react-native', 'flutter', 'prebuilt')),
+    commit_sha TEXT NOT NULL,
+    worktree TEXT NOT NULL,
+    package_id TEXT,
+    apk_path TEXT,
+    apk_sha256 TEXT,
+    manifest_json TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE artifacts (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL
+        CHECK (kind IN ('screenshot', 'hierarchy', 'logcat', 'build_log', 'apk')),
+    media_type TEXT NOT NULL,
+    path TEXT NOT NULL UNIQUE,
+    sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+    build_id TEXT NOT NULL REFERENCES builds (id),
+    commit_sha TEXT NOT NULL,
+    session_id TEXT REFERENCES sessions (id),
+    label TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE nav_paths (
+    id TEXT PRIMARY KEY,
+    package_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    steps_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (package_id, name)
+);
+
+CREATE TABLE audit_events (
+    id INTEGER PRIMARY KEY,
+    at TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    session_id TEXT,
+    device_id TEXT,
+    build_id TEXT,
+    details_json TEXT NOT NULL DEFAULT '{}'
+);
+"""
+
+MIGRATIONS: Final[tuple[str, ...]] = (V1_INITIAL,)

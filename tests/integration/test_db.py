@@ -1,0 +1,184 @@
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import Path
+
+import aiosqlite
+import pytest
+
+from devicefarm.contracts.errors import DeviceUnavailable
+from devicefarm.contracts.ids import DeviceId, SessionId
+from devicefarm.contracts.states import DeviceHealth, DeviceStatus, JobState, SessionState
+from devicefarm.db import connection
+from devicefarm.db.connection import migrate, open_database
+from devicefarm.db.leases import acquire_lease
+
+pytestmark = pytest.mark.integration
+
+EXPIRES = datetime(2026, 12, 4, 9, 15, tzinfo=UTC)
+TABLES = {
+    "devices",
+    "device_observations",
+    "sessions",
+    "builds",
+    "jobs",
+    "artifacts",
+    "nav_paths",
+    "audit_events",
+}
+
+
+@pytest.fixture
+async def db(tmp_path: Path) -> AsyncIterator[aiosqlite.Connection]:
+    conn = await open_database(tmp_path / "farm.db")
+    await migrate(conn)
+    yield conn
+    await conn.close()
+
+
+async def _add_device(
+    conn: aiosqlite.Connection,
+    device_id: str,
+    status: str = "available",
+    health: str = "healthy",
+) -> None:
+    await conn.execute(
+        "INSERT INTO devices (id, hardware_serial, adb_serial, model, manufacturer, api_level,"
+        " abi, status, health, last_seen_at) VALUES (?, ?, ?, 'Pixel 7', 'Google', 34,"
+        " 'arm64-v8a', ?, ?, '2026-12-04T09:00:00+00:00')",
+        (device_id, f"SYNTH-{device_id}", f"SYNTH-{device_id}", status, health),
+    )
+    await conn.commit()
+
+
+async def _lease_of(conn: aiosqlite.Connection, device_id: str) -> tuple[str, str | None]:
+    async with conn.execute("SELECT status, lease_id FROM devices WHERE id = ?", (device_id,)) as c:
+        row = await c.fetchone()
+    assert row is not None
+    return row[0], row[1]
+
+
+async def test_migrate_creates_plan_tables_in_wal_mode(db: aiosqlite.Connection) -> None:
+    async with db.execute("SELECT name FROM sqlite_master WHERE type = 'table'") as cur:
+        names = {r[0] for r in await cur.fetchall()}
+    assert names == TABLES | {"schema_migrations"}
+    async with db.execute("PRAGMA journal_mode") as cur:
+        assert (await cur.fetchone()) == ("wal",)
+    async with db.execute("PRAGMA foreign_keys") as cur:
+        assert (await cur.fetchone()) == (1,)
+
+
+async def test_migrate_is_idempotent(db: aiosqlite.Connection) -> None:
+    assert await migrate(db) == 1
+    async with db.execute("SELECT version FROM schema_migrations") as cur:
+        assert await cur.fetchall() == [(1,)]
+
+
+async def test_failed_migration_rolls_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    broken = "CREATE TABLE half_done (id INTEGER);\nCREATE TABLE oops (;"
+    monkeypatch.setattr(connection, "MIGRATIONS", (broken,))
+    conn = await open_database(tmp_path / "broken.db")
+    with pytest.raises(sqlite3.OperationalError):
+        await migrate(conn)
+    async with conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'") as cur:
+        assert {r[0] for r in await cur.fetchall()} == {"schema_migrations"}
+    async with conn.execute("SELECT COUNT(*) FROM schema_migrations") as cur:
+        assert await cur.fetchone() == (0,)
+    await conn.close()
+
+
+@pytest.mark.parametrize(("column", "enum"), [("status", DeviceStatus), ("health", DeviceHealth)])
+async def test_device_check_constraints_match_enums(
+    db: aiosqlite.Connection, column: str, enum: type[StrEnum]
+) -> None:
+    for i, value in enumerate(enum):
+        kwargs = {column: value.value}
+        await _add_device(db, f"d-{column}-{i}", **kwargs)
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+        await _add_device(db, "d-bad", **{column: "busy"})
+
+
+@pytest.mark.parametrize(("table", "enum"), [("sessions", SessionState), ("jobs", JobState)])
+async def test_state_check_constraints_match_enums(
+    db: aiosqlite.Connection, table: str, enum: type[StrEnum]
+) -> None:
+    await _add_device(db, "d-1")
+    ts = "2026-12-04T09:00:00+00:00"
+    sql = {
+        "sessions": "INSERT INTO sessions (id, device_id, owner, state, created_at,"
+        " heartbeat_at, expires_at) VALUES (?, 'd-1', 'agent', ?, ?, ?, ?)",
+        "jobs": "INSERT INTO jobs (id, kind, state, created_at) VALUES (?, 'build', ?, ?)",
+    }[table]
+    for i, value in enumerate([*[v.value for v in enum], "bogus"]):
+        params = (f"x-{i}", value, ts, ts, ts) if table == "sessions" else (f"x-{i}", value, ts)
+        if value == "bogus":
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+                await db.execute(sql, params)
+        else:
+            await db.execute(sql, params)
+
+
+async def test_lease_marks_device_leased(db: aiosqlite.Connection) -> None:
+    await _add_device(db, "d-1")
+    await acquire_lease(db, DeviceId("d-1"), SessionId("s-1"), EXPIRES)
+    assert await _lease_of(db, "d-1") == ("leased", "s-1")
+    async with db.execute("SELECT lease_expires_at FROM devices") as cur:
+        assert await cur.fetchone() == (EXPIRES.isoformat(),)
+
+
+@pytest.mark.parametrize("status", ["leased", "offline", "unauthorized", "maintenance"])
+async def test_lease_refused_unless_available(db: aiosqlite.Connection, status: str) -> None:
+    await _add_device(db, "d-1", status=status)
+    with pytest.raises(DeviceUnavailable) as caught:
+        await acquire_lease(db, DeviceId("d-1"), SessionId("s-1"), EXPIRES)
+    assert caught.value.details == {"device_id": "d-1", "session_id": "s-1"}
+    assert await _lease_of(db, "d-1") == (status, None)
+
+
+async def test_second_lease_and_unknown_device_are_refused(db: aiosqlite.Connection) -> None:
+    await _add_device(db, "d-1")
+    await acquire_lease(db, DeviceId("d-1"), SessionId("s-1"), EXPIRES)
+    with pytest.raises(DeviceUnavailable):
+        await acquire_lease(db, DeviceId("d-1"), SessionId("s-2"), EXPIRES)
+    with pytest.raises(DeviceUnavailable):
+        await acquire_lease(db, DeviceId("nope"), SessionId("s-3"), EXPIRES)
+    assert await _lease_of(db, "d-1") == ("leased", "s-1")
+
+
+async def _reserve_any(path: Path, session: SessionId, devices: list[DeviceId]) -> DeviceId | None:
+    conn = await open_database(path)
+    try:
+        for device in devices:
+            try:
+                await acquire_lease(conn, device, session, EXPIRES)
+            except DeviceUnavailable:
+                continue
+            return device
+        return None
+    finally:
+        await conn.close()
+
+
+@pytest.mark.parametrize("device_count", [1, 5])
+async def test_50_concurrent_reservations_never_double_lease(
+    db: aiosqlite.Connection, tmp_path: Path, device_count: int
+) -> None:
+    devices = [DeviceId(f"d-{i}") for i in range(device_count)]
+    for device in devices:
+        await _add_device(db, device)
+
+    async with asyncio.TaskGroup() as tg:
+        tasks = [
+            tg.create_task(_reserve_any(tmp_path / "farm.db", SessionId(f"s-{i}"), devices))
+            for i in range(50)
+        ]
+    won = [t.result() for t in tasks if t.result() is not None]
+
+    assert sorted(won) == sorted(devices)
+    async with db.execute("SELECT lease_id FROM devices WHERE status = 'leased'") as cur:
+        lease_ids = [r[0] for r in await cur.fetchall()]
+    assert len(lease_ids) == device_count == len(set(lease_ids))
