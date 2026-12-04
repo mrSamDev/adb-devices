@@ -11,6 +11,7 @@ import os
 import re
 import signal
 from asyncio.subprocess import PIPE
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -28,6 +29,7 @@ DEFAULT_MAX_STDOUT_BYTES: Final = 32 * 1024 * 1024
 DEFAULT_MAX_STDERR_BYTES: Final = 64 * 1024
 REAP_TIMEOUT_SECONDS: Final = 2.0
 _ERROR_STDERR_CHARS: Final = 300
+_ENV_ALLOWED: Final = frozenset({"PATH", "HOME"})
 _READ_CHUNK_BYTES: Final = 64 * 1024
 # A leading letter or digit keeps a serial from being read as an adb flag; the rest covers
 # USB serials, ip:port and mDNS names (`adb-XXXX._adb-tls-connect._tcp`).
@@ -81,15 +83,23 @@ class SubprocessRunner:
         adb_path: The adb executable.
         max_stdout_bytes: Larger output fails the command and kills the process.
         max_stderr_bytes: Stderr beyond this is discarded.
+        environ: Source for the child's environment; only PATH, HOME and `ANDROID_*` are
+            passed on, so tokens and credentials in the farm's environment never reach adb.
     """
 
     def __init__(
         self,
         adb_path: Path,
+        environ: Mapping[str, str],
         max_stdout_bytes: int = DEFAULT_MAX_STDOUT_BYTES,
         max_stderr_bytes: int = DEFAULT_MAX_STDERR_BYTES,
     ) -> None:
         self._adb_path = adb_path
+        self._env = {
+            key: value
+            for key, value in environ.items()
+            if key in _ENV_ALLOWED or key.startswith("ANDROID_")
+        }
         self._max_stdout_bytes = max_stdout_bytes
         self._max_stderr_bytes = max_stderr_bytes
 
@@ -104,6 +114,7 @@ class SubprocessRunner:
                 stdout=PIPE,
                 stderr=PIPE,
                 start_new_session=True,
+                env=self._env,
             )
         except OSError as err:
             raise AdbCommandFailed(
