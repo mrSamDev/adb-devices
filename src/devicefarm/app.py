@@ -128,7 +128,7 @@ async def _build_services(
     data_dir = _prepare_data_dir(config.data_dir, wiring.euid)
     output_root = _prepare_output_root(data_dir / "outputs", wiring.euid)
     lease_conn, job_conn, audit_conn, read_conn, artifact_conn = [
-        await _open(stack, data_dir / _DATABASE_FILE) for _ in range(5)
+        await _open(stack, data_dir / _DATABASE_FILE, wiring.euid) for _ in range(5)
     ]
     await migrate(lease_conn)
     jobs = JobStore(job_conn, clock)
@@ -206,23 +206,24 @@ def _prepare_data_dir(configured: Path, euid: int) -> Path:
     return data_dir
 
 
-def _require_private_database_files(path: Path) -> None:
+def _require_private_database_files(path: Path, euid: int) -> None:
     for candidate in (path, *(path.with_name(path.name + suffix) for suffix in ("-wal", "-shm"))):
         try:
-            mode = candidate.lstat().st_mode
+            info = candidate.lstat()
         except FileNotFoundError:
             continue
-        if mode & 0o077:
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != euid or info.st_mode & 0o077:
             raise ConfigInvalid(
-                f"{candidate} is accessible to group or others; run chmod 600 on it "
-                "(a symlink is refused too: remove it)",
+                f"{candidate} must be a regular file owned by uid {euid} with mode 0600 "
+                f"(it is uid {info.st_uid}, mode {stat.S_IMODE(info.st_mode):04o}); "
+                "remove a symlink or FIFO, chown it, and run chmod 600",
                 {"path": str(candidate)},
             )
 
 
-async def _open(stack: AsyncExitStack, path: Path) -> aiosqlite.Connection:
-    _require_private_database_files(path)
-    flags = os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+async def _open(stack: AsyncExitStack, path: Path, euid: int) -> aiosqlite.Connection:
+    _require_private_database_files(path, euid)
+    flags = os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     try:
         # SQLite gives the -wal and -shm files the main file's mode, so create it 0600 first.
         os.close(os.open(path, flags, 0o600))
