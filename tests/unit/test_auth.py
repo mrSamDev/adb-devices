@@ -74,3 +74,29 @@ def test_every_token_is_compared_even_after_a_match(monkeypatch: pytest.MonkeyPa
         hashlib.sha256(t.encode()).digest() for t in (TOKEN_A, TOKEN_B)
     )
     assert {len(d) for d in compared} == {32}
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "~unowned",
+        "~alice",
+        "",
+        "Alice",
+        "-alice",
+        ".alice",
+        "al ice",
+        "alice/../bob",
+        "a" * 65,
+        "é",
+    ],
+)
+def test_caller_names_outside_the_allowed_pattern_are_refused(name: str) -> None:
+    with pytest.raises(ConfigInvalid, match="caller name") as err:
+        BearerAuthenticator({name: SecretStr(TOKEN_A)})
+    assert err.value.details == {"caller": name}
+
+
+@pytest.mark.parametrize("name", ["alice", "ci.bot-1", "a_b", "0", "a" * 64])
+def test_caller_names_inside_the_pattern_are_accepted(name: str) -> None:
+    assert BearerAuthenticator({name: SecretStr(TOKEN_A)}).authenticate(f"Bearer {TOKEN_A}") == name

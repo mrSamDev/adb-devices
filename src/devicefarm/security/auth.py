@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 from collections.abc import Mapping
 from typing import Final
 
@@ -17,6 +18,9 @@ from devicefarm.contracts.errors import ConfigInvalid
 
 MIN_TOKEN_CHARS: Final = 32
 _SCHEME: Final = "Bearer "
+# Names become job and session owners. A leading '~' is excluded because the database marks
+# jobs from before ownership existed as '~unowned'; no token may claim that identity.
+_CALLER_NAME: Final = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 
 
 def _digest(token: str) -> bytes:
@@ -31,7 +35,8 @@ class BearerAuthenticator:
             owner; the secret is never logged or included in an error.
 
     Raises:
-        ConfigInvalid: No tokens, or a token shorter than `MIN_TOKEN_CHARS`.
+        ConfigInvalid: No tokens, a caller name outside `[a-z0-9][a-z0-9_.-]{0,63}`, or a
+            token shorter than `MIN_TOKEN_CHARS`.
     """
 
     def __init__(self, tokens: Mapping[str, SecretStr]) -> None:
@@ -40,6 +45,11 @@ class BearerAuthenticator:
                 "at least one API token must be configured; refusing to run unauthenticated"
             )
         for name, secret in tokens.items():
+            if _CALLER_NAME.fullmatch(name) is None:
+                raise ConfigInvalid(
+                    f"caller name {name!r} must match [a-z0-9][a-z0-9_.-]{{0,63}}; rename it",
+                    {"caller": name},
+                )
             if len(secret.get_secret_value()) < MIN_TOKEN_CHARS:
                 raise ConfigInvalid(
                     f"API token for {name!r} is shorter than {MIN_TOKEN_CHARS} characters; "
