@@ -69,7 +69,11 @@ def error_response(
 
 async def _farm_error(_: Request, raised: Exception) -> JSONResponse:
     err = cast(DeviceFarmError, raised)  # registered for this type only
-    status = STATUS_BY_CODE.get(err.code, 500)
+    status = STATUS_BY_CODE.get(err.code)
+    if status is None:
+        # A farm-side fault: its message and details can hold host paths.
+        logger.error("unmapped farm error", extra={"code": err.code})
+        return error_response(500, err.code, "the farm failed to handle this request")
     return error_response(status, err.code, err.message, err.details)
 
 
