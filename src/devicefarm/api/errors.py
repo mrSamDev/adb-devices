@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from devicefarm.contracts.errors import DeviceFarmError, ErrorDetail
+from devicefarm.diagnostics.redaction import redact
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +73,15 @@ async def _farm_error(_: Request, raised: Exception) -> JSONResponse:
     status = STATUS_BY_CODE.get(err.code)
     if status is None:
         # A farm-side fault: its message and details can hold host paths.
-        logger.error("unmapped farm error", extra={"code": err.code})
+        logger.error(
+            "unmapped farm error",
+            extra={
+                "code": err.code,
+                "error_message": redact(err.message),
+                "error_details": {key: redact(str(value)) for key, value in err.details.items()},
+            },
+            exc_info=err,
+        )
         return error_response(500, err.code, "the farm failed to handle this request")
     return error_response(status, err.code, err.message, err.details)
 

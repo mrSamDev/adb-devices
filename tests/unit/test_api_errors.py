@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -40,6 +42,33 @@ async def test_server_side_fault_does_not_leak_message_or_details() -> None:
     assert ROOT not in response.text
     assert response.json()["error"]["details"] == {}
     assert response.json()["error"]["code"] == ArtifactRejectedError.code
+
+
+async def test_server_side_fault_is_logged_with_message_and_traceback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.ERROR, logger="devicefarm.api.errors"):
+        response = await get("/server-fault")
+    (record,) = caplog.records
+    assert record.exc_info is not None
+    assert record.exc_info[0] is ArtifactRejectedError
+    assert ROOT in record.error_message  # type: ignore[attr-defined]  # LogRecord extra field
+    assert record.error_details == {"root": ROOT}  # type: ignore[attr-defined]  # LogRecord extra field
+    assert ROOT not in response.text
+
+
+async def test_logged_message_is_redacted(caplog: pytest.LogCaptureFixture) -> None:
+    app = failing_app()
+
+    @app.get("/secret")
+    async def secret() -> None:
+        raise ArtifactRejectedError("rejected, password=hunter2hunter2", {})
+
+    transport = httpx.ASGITransport(app=app)
+    with caplog.at_level(logging.ERROR, logger="devicefarm.api.errors"):
+        async with httpx.AsyncClient(transport=transport, base_url="http://farm") as client:
+            await client.get("/secret")
+    assert "hunter2hunter2" not in caplog.records[0].error_message  # type: ignore[attr-defined]  # extra field
 
 
 async def test_caller_side_fault_keeps_its_message_and_details() -> None:
