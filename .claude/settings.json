@@ -1,4 +1,6 @@
 {
+  "enabledPlugins": { "aws-core@claude-plugins-official": false },
+"skillOverrides": { "find-skills": "off" },
   "permissions": {
     "allow": [
       "Bash(uv run pytest -m \"not hardware\"*)",
