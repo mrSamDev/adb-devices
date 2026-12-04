@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass
 from typing import Final
 
-from devicefarm.contracts.errors import DeviceFarmError
+from devicefarm.contracts.errors import AdbParseError
 from devicefarm.contracts.ids import AdbSerial
 from devicefarm.contracts.models import BatteryStatus, DeviceInfo, DisplaySettings, DisplaySize
 from devicefarm.contracts.states import AdbConnectionState
@@ -29,12 +29,6 @@ _STATUS_CHARGING: Final = 2
 _MAX_FIELD_CHARS: Final = 64
 _MAX_SERIAL_CHARS: Final = 64
 _HIERARCHY_END: Final = "</hierarchy>"
-
-
-class AdbParseError(DeviceFarmError):
-    """adb printed output the parser does not understand."""
-
-    code = "adb_parse_error"
 
 
 @dataclass(frozen=True, slots=True)

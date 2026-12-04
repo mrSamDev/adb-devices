@@ -54,6 +54,12 @@ class AdbTimeout(DeviceFarmError):
     code = "adb_timeout"
 
 
+class AdbParseError(DeviceFarmError):
+    """adb printed output the parser does not understand."""
+
+    code = "adb_parse_error"
+
+
 class BuildFailed(DeviceFarmError):
     """The build tool exited non-zero or produced no valid APK."""
 

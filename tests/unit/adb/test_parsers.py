@@ -3,7 +3,6 @@ from __future__ import annotations
 import pytest
 
 from devicefarm.adb.parsers import (
-    AdbParseError,
     parse_battery,
     parse_devices_l,
     parse_display_settings,
@@ -12,6 +11,7 @@ from devicefarm.adb.parsers import (
     parse_identity,
     sanitize_text,
 )
+from devicefarm.contracts.errors import AdbParseError
 from devicefarm.contracts.states import AdbConnectionState
 from tests.conftest import ADB_FIXTURES, PHONE_MODELS
 

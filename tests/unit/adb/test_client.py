@@ -8,9 +8,8 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from devicefarm.adb.client import SubprocessAdbClient
-from devicefarm.adb.parsers import AdbParseError
 from devicefarm.adb.runner import AdbCommand
-from devicefarm.contracts.errors import AdbCommandFailed
+from devicefarm.contracts.errors import AdbCommandFailed, AdbParseError
 from devicefarm.contracts.ids import AdbSerial
 from devicefarm.contracts.models import AdbAddress, DisplaySize
 from tests.conftest import ADB_FIXTURES
