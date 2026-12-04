@@ -6,6 +6,7 @@ worker's finish can never resurrect or overwrite a terminal state.
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -103,11 +104,16 @@ def _optional_time(text: str | None) -> datetime | None:
 
 
 class JobStore:
-    """Job and build rows over one SQLite connection."""
+    """Job and build rows over one SQLite connection.
+
+    Writes are serialised by a lock: the connection has one transaction, so a rollback
+    after a duplicate build ID would otherwise also discard another task's pending insert.
+    """
 
     def __init__(self, conn: aiosqlite.Connection, clock: Clock) -> None:
         self._conn = conn
         self._clock = clock
+        self._write_lock = asyncio.Lock()
 
     async def submit_build(self, submission: BuildSubmission) -> None:
         """Insert a queued job and its build in one transaction.
@@ -116,40 +122,43 @@ class JobStore:
             BuildIdTakenError: `build_id` exists. `builds.id` is the uniqueness guarantee the
                 build framework leaves to its callers.
         """
-        now = _utc_text(self._clock.now())
-        try:
-            await self._conn.execute(
-                "INSERT INTO jobs (id, kind, state, created_at) VALUES (?, ?, 'queued', ?)",
-                (submission.job_id, BUILD_KIND, now),
-            )
-            await self._conn.execute(
-                "INSERT INTO builds (id, job_id, framework, commit_sha, worktree, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (
-                    submission.build_id,
-                    submission.job_id,
-                    submission.framework.value,
-                    submission.commit_sha,
-                    str(submission.worktree),
-                    now,
-                ),
-            )
-            await self._conn.commit()
-        except sqlite3.IntegrityError as err:
-            await self._conn.rollback()
-            raise BuildIdTakenError(
-                f"build {submission.build_id} already exists; submit with a new build ID",
-                {"build_id": submission.build_id},
-            ) from err
+        async with self._write_lock:
+            now = _utc_text(self._clock.now())
+            try:
+                await self._conn.execute(
+                    "INSERT INTO jobs (id, kind, state, created_at) VALUES (?, ?, 'queued', ?)",
+                    (submission.job_id, BUILD_KIND, now),
+                )
+                await self._conn.execute(
+                    "INSERT INTO builds (id, job_id, framework, commit_sha, worktree, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        submission.build_id,
+                        submission.job_id,
+                        submission.framework.value,
+                        submission.commit_sha,
+                        str(submission.worktree),
+                        now,
+                    ),
+                )
+                await self._conn.commit()
+            except sqlite3.IntegrityError as err:
+                await self._conn.rollback()
+                raise BuildIdTakenError(
+                    f"build {submission.build_id} already exists; submit with a new build ID",
+                    {"build_id": submission.build_id},
+                ) from err
 
     async def claim(self, job_id: JobId) -> bool:
         """Move `queued` to `running`; False if another worker or a cancel got there first."""
-        cursor = await self._conn.execute(
-            "UPDATE jobs SET state = 'running', started_at = ? WHERE id = ? AND state = 'queued'",
-            (_utc_text(self._clock.now()), job_id),
-        )
-        await self._conn.commit()
-        return cursor.rowcount == 1
+        async with self._write_lock:
+            cursor = await self._conn.execute(
+                "UPDATE jobs SET state = 'running', started_at = ? "
+                "WHERE id = ? AND state = 'queued'",
+                (_utc_text(self._clock.now()), job_id),
+            )
+            await self._conn.commit()
+            return cursor.rowcount == 1
 
     async def finish(
         self,
@@ -159,15 +168,16 @@ class JobStore:
         error_message: str | None = None,
     ) -> bool:
         """Move `running` to a terminal state; False if the job is no longer running."""
-        if state not in _TERMINAL:
-            raise ValueError(f"finish needs a terminal state, got {state}")
-        cursor = await self._conn.execute(
-            "UPDATE jobs SET state = ?, finished_at = ?, error_code = ?, error_message = ? "
-            "WHERE id = ? AND state = 'running'",
-            (state.value, _utc_text(self._clock.now()), error_code, error_message, job_id),
-        )
-        await self._conn.commit()
-        return cursor.rowcount == 1
+        async with self._write_lock:
+            if state not in _TERMINAL:
+                raise ValueError(f"finish needs a terminal state, got {state}")
+            cursor = await self._conn.execute(
+                "UPDATE jobs SET state = ?, finished_at = ?, error_code = ?, error_message = ? "
+                "WHERE id = ? AND state = 'running'",
+                (state.value, _utc_text(self._clock.now()), error_code, error_message, job_id),
+            )
+            await self._conn.commit()
+            return cursor.rowcount == 1
 
     async def cancel(self, job_id: JobId) -> None:
         """Mark a queued or running job cancelled.
@@ -179,52 +189,56 @@ class JobStore:
             JobNotFoundError: No such job.
             JobAlreadyFinishedError: The job is already terminal.
         """
-        cursor = await self._conn.execute(
-            "UPDATE jobs SET state = 'cancelled', finished_at = ? "
-            "WHERE id = ? AND state IN ('queued', 'running')",
-            (_utc_text(self._clock.now()), job_id),
-        )
-        await self._conn.commit()
-        if cursor.rowcount == 1:
-            return
-        job = await self.get_job(job_id)
-        raise JobAlreadyFinishedError(
-            f"job {job_id} already {job.state}; nothing to cancel",
-            {"job_id": job_id, "state": job.state.value},
-        )
+        async with self._write_lock:
+            cursor = await self._conn.execute(
+                "UPDATE jobs SET state = 'cancelled', finished_at = ? "
+                "WHERE id = ? AND state IN ('queued', 'running')",
+                (_utc_text(self._clock.now()), job_id),
+            )
+            await self._conn.commit()
+            if cursor.rowcount == 1:
+                return
+            job = await self.get_job(job_id)
+            raise JobAlreadyFinishedError(
+                f"job {job_id} already {job.state}; nothing to cancel",
+                {"job_id": job_id, "state": job.state.value},
+            )
 
     async def record_build(self, manifest: BuildManifest, apk_path: Path) -> None:
         """Store a finished build's manifest and the path of its published APK."""
-        cursor = await self._conn.execute(
-            "UPDATE builds SET package_id = ?, apk_path = ?, apk_sha256 = ?, manifest_json = ? "
-            "WHERE id = ?",
-            (
-                manifest.package_id,
-                str(apk_path),
-                manifest.apk_sha256,
-                manifest.model_dump_json(),
-                manifest.build_id,
-            ),
-        )
-        await self._conn.commit()
-        if cursor.rowcount != 1:
-            raise BuildNotFoundError(
-                f"build {manifest.build_id} does not exist", {"build_id": manifest.build_id}
+        async with self._write_lock:
+            cursor = await self._conn.execute(
+                "UPDATE builds SET package_id = ?, apk_path = ?, apk_sha256 = ?, manifest_json = ? "
+                "WHERE id = ?",
+                (
+                    manifest.package_id,
+                    str(apk_path),
+                    manifest.apk_sha256,
+                    manifest.model_dump_json(),
+                    manifest.build_id,
+                ),
             )
+            await self._conn.commit()
+            if cursor.rowcount != 1:
+                raise BuildNotFoundError(
+                    f"build {manifest.build_id} does not exist", {"build_id": manifest.build_id}
+                )
 
     async def fail_interrupted(self) -> int:
         """End jobs a previous process left queued or running; return how many.
 
         Their request parameters lived in memory, so they cannot resume.
         """
-        cursor = await self._conn.execute(
-            "UPDATE jobs SET state = 'failed', finished_at = ?, error_code = 'job_interrupted', "
-            "error_message = 'the farm restarted before this job finished; submit it again' "
-            "WHERE state IN ('queued', 'running')",
-            (_utc_text(self._clock.now()),),
-        )
-        await self._conn.commit()
-        return cursor.rowcount
+        async with self._write_lock:
+            cursor = await self._conn.execute(
+                "UPDATE jobs SET state = 'failed', finished_at = ?, "
+                "error_code = 'job_interrupted', "
+                "error_message = 'the farm restarted before this job finished; submit it again' "
+                "WHERE state IN ('queued', 'running')",
+                (_utc_text(self._clock.now()),),
+            )
+            await self._conn.commit()
+            return cursor.rowcount
 
     async def get_job(self, job_id: JobId) -> JobRecord:
         """Return the job; raises `JobNotFoundError`."""

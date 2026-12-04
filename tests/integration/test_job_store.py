@@ -144,3 +144,18 @@ async def test_fail_interrupted_ends_queued_and_running_only(store: JobStore) ->
         JobState.SUCCEEDED,
     ]
     assert one.error_code == "job_interrupted"
+
+
+async def test_concurrent_submissions_with_duplicates_leave_no_orphans(
+    store: JobStore, conn: aiosqlite.Connection
+) -> None:
+    submissions = [submission(n, build=f"build-{n % 10}") for n in range(40)]
+    outcomes = await asyncio.gather(
+        *(store.submit_build(s) for s in submissions), return_exceptions=True
+    )
+    assert sum(isinstance(o, BuildIdTakenError) for o in outcomes) == 30
+    async with conn.execute("SELECT COUNT(*) FROM jobs") as cur:
+        jobs = (await cur.fetchone())[0]  # type: ignore[index]  # COUNT always yields a row
+    async with conn.execute("SELECT COUNT(*) FROM builds") as cur:
+        builds = (await cur.fetchone())[0]  # type: ignore[index]  # COUNT always yields a row
+    assert (jobs, builds) == (10, 10)
