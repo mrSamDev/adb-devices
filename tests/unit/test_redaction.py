@@ -126,3 +126,37 @@ def test_hostile_megabyte_inputs_redact_quickly(hostile: str) -> None:
     started = time.monotonic()
     redact(hostile)
     assert time.monotonic() - started < 5.0
+
+
+@pytest.mark.parametrize(
+    ("line", "leaked"),
+    [
+        ('{"token":"abc\\"def ghi"}', "ghi"),
+        ('password = "a\\"b cdef"', "cdef"),
+        ("pass=SYNTHp1 passcode=SYNTHp2 pin=SYNTHp3 otp: SYNTHp4", "SYNTHp"),
+        ("session=SYNTHs1 sid=SYNTHs2 user_pin=SYNTHs3", "SYNTHs"),
+        ('"api key": "SYNTHk1" api key=SYNTHk2', "SYNTHk"),
+        ("call (555)123-4567 now", "123-4567"),
+        ("mail user%40example.com now", "example.com"),
+        ("mail USER%40EXAMPLE.COM now", "EXAMPLE"),
+        (
+            "-----BEGIN "
+            + "PGP PRIVATE KEY BLOCK-----\nSYNTHpgpbody\n-----END PGP PRIVATE KEY BLOCK-----",
+            "SYNTHpgpbody",
+        ),
+    ],
+)
+def test_review_bypass_is_closed(line: str, leaked: str) -> None:
+    assert leaked not in redact(line)
+
+
+def test_private_key_begin_past_the_line_cap_still_redacts_the_body() -> None:
+    begin = "-----BEGIN " + "PRIVATE KEY-----"
+    out = redact("x" * 10_000 + begin + "\nSYNTHbody\n-----END " + "PRIVATE KEY-----\nafter")
+    assert "SYNTHbody" not in out
+    assert out.splitlines()[-1] == "after"
+
+
+@pytest.mark.parametrize("line", ["spinner=3 shipping=fast", "compass=north", "sidebar=open"])
+def test_short_key_names_do_not_match_inside_other_words(line: str) -> None:
+    assert redact(line) == line

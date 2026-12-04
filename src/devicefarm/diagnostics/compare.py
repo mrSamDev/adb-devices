@@ -7,6 +7,7 @@ explicit regions. Pillow is used only to decode PNGs and difference them.
 
 from __future__ import annotations
 
+import zlib
 from dataclasses import dataclass
 from io import BytesIO
 from typing import ClassVar, Final
@@ -149,6 +150,9 @@ def _decode(content: bytes, which: str) -> Image.Image:
     except (
         UnidentifiedImageError,
         OSError,
+        ValueError,
+        SyntaxError,
+        zlib.error,
         Image.DecompressionBombError,
         Image.DecompressionBombWarning,
     ) as err:

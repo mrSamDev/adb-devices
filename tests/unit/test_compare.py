@@ -167,3 +167,27 @@ def test_tolerance_outside_byte_range_is_rejected(tolerance: int) -> None:
 def test_status_bar_taller_than_the_screen_is_rejected() -> None:
     with pytest.raises(InvalidComparisonError):
         compare_screenshots(_png(_screen()), _png(_screen()), MaskSpec(status_bar_px=HEIGHT + 1))
+
+
+def test_oversized_text_chunks_are_a_typed_error() -> None:
+    def chunk(tag: bytes, body: bytes) -> bytes:
+        return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body))
+
+    header = chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+    text = b"".join(chunk(b"tEXt", b"k\x00" + b"v" * 60_000) for _ in range(2000))
+    idat = chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00"))
+    bomb = b"\x89PNG\r\n\x1a\n" + header + text + idat + chunk(b"IEND", b"")
+    with pytest.raises(ImageUndecodableError):
+        compare_screenshots(bomb, bomb, MaskSpec(status_bar_px=0))
+
+
+def test_corrupt_zlib_stream_is_a_typed_error() -> None:
+    def chunk(tag: bytes, body: bytes) -> bytes:
+        return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body))
+
+    header = chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0))
+    broken = (
+        b"\x89PNG\r\n\x1a\n" + header + chunk(b"IDAT", b"not a zlib stream") + chunk(b"IEND", b"")
+    )
+    with pytest.raises(ImageUndecodableError):
+        compare_screenshots(broken, _png(_screen()), MASK)

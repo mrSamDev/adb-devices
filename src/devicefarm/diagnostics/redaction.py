@@ -22,8 +22,8 @@ REDACTED: Final = "[REDACTED]"
 MAX_LINE_CHARS: Final = 4096
 _TRUNCATION_MARK: Final = "...[line truncated]"
 
-_PEM_BEGIN: Final = re.compile(r"-----BEGIN [A-Z ]{0,30}PRIVATE KEY-----")
-_PEM_END: Final = re.compile(r"-----END [A-Z ]{0,30}PRIVATE KEY-----")
+_PEM_BEGIN: Final = re.compile(r"-----BEGIN [A-Z ]{0,30}PRIVATE KEY(?: BLOCK)?-----")
+_PEM_END: Final = re.compile(r"-----END [A-Z ]{0,30}PRIVATE KEY(?: BLOCK)?-----")
 
 # Header-style names whose whole value (to end of line) is secret, including spaces.
 _WHOLE_VALUE: Final = re.compile(
@@ -32,13 +32,17 @@ _WHOLE_VALUE: Final = re.compile(
     re.IGNORECASE,
 )
 
+# Long names may carry affixes (sessionToken, auth_token). Short ones (pin, sid, otp) must
+# stand alone or follow `_`/`-`, so "shipping" and "sidebar" are left readable.
 _KEY_NAME: Final = (
-    r"[\w-]{0,40}(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|private[_-]?key"
+    r"(?:[\w-]{0,40}(?:token|secret|passw(?:or)?d|pwd|api[ _-]?key|private[ _-]?key"
     r"|credential|signature)[\w-]{0,40}"
+    r"|(?:[\w-]{0,40}[_-])?(?:pass|passcode|pin|otp|session|sid)(?:[_-]id)?)"
 )
 _KEY_VALUE: Final = re.compile(
     r"(?P<key>[\"']?\b" + _KEY_NAME + r"[\"']?[ \t]{0,8}[=:][ \t]{0,8})"
-    r"(?:(?P<dq>\")[^\"\n]{0,512}\"|(?P<sq>')[^'\n]{0,512}'|[^\s&\"',;}]{1,512})",
+    r"(?:(?P<dq>\")(?:[^\"\\\n]|\\.){0,512}\"|(?P<sq>')(?:[^'\\\n]|\\.){0,512}'"
+    r"|[^\s&\"',;}]{1,512})",
     re.IGNORECASE,
 )
 _URL_QUERY: Final = re.compile(
@@ -48,7 +52,7 @@ _URL_USERINFO: Final = re.compile(r"(://)[^/\s@]{1,128}(@)")
 _BEARER: Final = re.compile(r"(\bBearer[ \t]{1,8})[\w.~+/=-]{1,2048}", re.IGNORECASE)
 
 _WHOLE: Final = tuple(
-    re.compile(p)
+    re.compile(p, re.IGNORECASE if p.startswith(r"(?<![\w.+-])") else 0)
     for p in (
         r"eyJ[\w-]{1,2048}\.eyJ[\w-]{1,2048}\.[\w-]{1,2048}",  # JWT
         r"\b(?:ghp|gho|ghs|github_pat)_[A-Za-z0-9_]{20,255}",
@@ -57,9 +61,9 @@ _WHOLE: Final = tuple(
         r"\bAIza[\w-]{30,60}",
         r"\bxox[abprs]-[A-Za-z0-9-]{10,255}",
         r"\bAKIA[0-9A-Z]{16}\b",
-        r"(?<![\w.+-])[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){1,8}",  # email
+        r"(?<![\w.+-])[\w.+-]{1,64}(?:@|%40)[\w-]{1,63}(?:\.[\w-]{1,63}){1,8}",  # email
         r"(?<![\w.])\+\d{1,3}(?:[ .-]?\(?\d{1,4}\)?){2,5}(?!\w)",  # international phone
-        r"(?<![\w.:-])\(?\d{3}\)?[ .-]\d{3}[ .-]\d{4}(?![\w:])",  # NANP, separated
+        r"(?<![\w.:-])\(?\d{3}\)?[ .-]?\d{3}[ .-]\d{4}(?![\w:])",  # NANP, separated
         r"(?<![\w.:-])0\d{3,4}[ ]\d{5,6}(?![\w:])",  # UK-style national
         r"(?<![\w.:-])(?:0\d{10}|\d{10})(?![\w:.])",  # unseparated national
     )
@@ -80,12 +84,14 @@ def redact_lines(lines: Iterable[str]) -> list[str]:
     out: list[str] = []
     in_private_key = False
     for raw in lines:
-        line = _cap(unicodedata.normalize("NFKC", raw))
+        line = unicodedata.normalize("NFKC", raw)
+        # The key markers are looked for before the cap so a BEGIN far along a long line
+        # still hides the body lines that follow.
         if in_private_key or _PEM_BEGIN.search(line):
             in_private_key = _PEM_END.search(line) is None
             out.append(REDACTED)
         else:
-            out.append(_redact_line(line))
+            out.append(_redact_line(_cap(line)))
     return out
 
 
