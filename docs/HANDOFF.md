@@ -1,76 +1,66 @@
 # Handoff — state at end of day 2026-12-04
 
-Verified from git or agent reports on that day. Nothing is pushed. All agents are stopped.
+Everything is merged and pushed. `origin/main` is at `df34279` (gate green: 1197 tests, mypy, ruff, bandit, pre-commit). Tag `contracts-v0.1` is on `d0c248a` (schema v3, `AdbParseError` in contracts). All agents are stopped.
 
-## 1. Merge first (Integrator, you)
+## 1. Merged, but not finished
 
-`main` was at `59bd208`. Two branches are ready:
+Both branches below went into `main` ahead of review so there is one starting point. Do not deploy from `main` until the first one is done.
 
-```bash
-cd /home/sijosam1/Desktop/work/adb-devices
-/tmp/claude-1000/-home-sijosam1-Desktop-work-adb-devices/97c048f4-19e7-4ba4-8784-63dda9de1ab6/scratchpad/integrate.sh architect/contract-followups wp/05-ui-observe-act
-```
+### WP09 REST API, jobs, auth — needs the ownership round and a review
 
-The script switches to main, creates `integrate/<date>`, runs `git merge --no-ff` for each branch, runs the gate, then `git merge --ff-only` into main. The `wp-ownership` pre-commit hook false-positives on `integrate/...`. If it stops there after the gate is otherwise green: `git switch main && git merge --ff-only integrate/<date> && git branch -d integrate/<date>`.
-
-| Branch | Head | State |
-| --- | --- | --- |
-| `architect/contract-followups` | `63d2996` | Reviewed. Unique `devices.adb_serial` (migration 2); `AdbParseError` moved to `contracts/errors.py`; registry dead-branch cleanup; migration 3 (`jobs.owner`, `jobs.payload_json`, index `jobs_by_owner`); `security/__init__.py`. 919 tests per the architect. |
-| `wp/05-ui-observe-act` | `7b6fb3d` | Reviewed and security-reviewed, SECURE. 1026 tests, bandit clean. Fixtures synthetic. |
-
-Then tag `contracts-v0.1` (or `contracts-v0.2` if v0.1 was already tagged).
-
-## 2. Stopped mid-work: WP09 (`wp/09-rest-api`, worktree `../df-wp09`)
-
-Head `3e22296`, plus a staged, uncommitted change to `docs/reports/WP-09.md`. Builder was stopped during its first fix round.
-- Done in `3e22296`: request body bound, per-caller job cap, no build kept for a cancelled job, host paths out of job errors, audit before acting.
-- Unconfirmed from the first fix list (check each in code): IntegrityError narrowing; wrong docstrings (`routes.py` ~326, `schemas.py` ~51); sha256 token comparison; read-path locking and bare `create_task` in `runner.py`; `finish()` bare `ValueError`; `target_framework` pattern and field `max_length`.
-- Not started, the ownership round (decision: per-caller ownership):
-  1. Rebase onto merged `main`.
-  2. `BuildSubmission` gets `owner` and request params; `submit_build` inserts `owner` and `payload_json`.
-  3. `JobRecord` gets `owner` and `payload_json`; `get_job` and `cancel` take `caller` and use `WHERE id = ? AND owner = ?`; other callers get the same not-found error.
-  4. `get_build` joins `jobs` via `builds.job_id` and checks `jobs.owner`; log and artifact routes go through it.
-  5. Replace `fail_interrupted` with re-queue of queued jobs that have a payload; running jobs and legacy `~unowned` jobs fail as `job_interrupted`.
-  6. `BearerAuthenticator` validates caller names (`^[a-z0-9][a-z0-9_.-]{0,63}$`, reject a leading `~`), test that `~unowned` is rejected.
-  7. Test fixtures inserting into `jobs` supply `owner`.
-- Then reviewer plus security reviewer on the delta, then merge.
+Worktree `../df-wp09`, branch `wp/09-rest-api` (already in `main`; start new work from `main`, not from that branch).
+- In `main` and fixed: request body bound, per-caller job cap, no build kept for a cancelled job, host paths kept out of job errors, audit before acting.
+- Fixes from the first security review not confirmed done (check each in code): `IntegrityError` narrowing in `jobs/store.py`; wrong docstrings (`api/routes.py` ~326 cancel order, `api/schemas.py` ~51 worktree confinement); sha256 comparison of tokens so the compare is length independent; unlocked reads in `get_job`/`get_build` and bare `asyncio.create_task` in `runner.py`; bare `ValueError` in `finish()`; `target_framework` pattern and `max_length` on string fields.
+- Ownership round (decision made: per-caller ownership). Migration 3 already added `jobs.owner` (default `~unowned`), `jobs.payload_json` and index `jobs_by_owner`; there is deliberately no `builds.owner`.
+  1. `BuildSubmission` gets `owner` and the request parameters; `JobStore.submit_build` inserts `owner` and `payload_json`.
+  2. `JobRecord` gets `owner` and `payload_json`; `get_job` and `cancel` take `caller` and use `WHERE id = ? AND owner = ?`; another caller's job gives the same not-found error as a missing one.
+  3. `get_build` joins `jobs` on `builds.job_id` and checks `jobs.owner`; the log and artifact routes go through it.
+  4. Replace `fail_interrupted` with re-queueing queued jobs that have a payload; running jobs and legacy `~unowned` jobs still fail as `job_interrupted`.
+  5. `BearerAuthenticator` validates caller names (`^[a-z0-9][a-z0-9_.-]{0,63}$`, reject a leading `~`) and has a test that `~unowned` is rejected. The migration comment depends on this rule.
+  6. Test fixtures that insert into `jobs` supply `owner`.
+- Then: reviewer plus security reviewer on the delta, then merge.
 - Open contract request: mount `create_api` in WP01 `app.py` (four separate SQLite connections, authenticator from operator tokens, unique ID factories, `JobRunner.running()` in the lifespan). Nothing serves the API until this is done; needs your sign-off.
+- Until the ownership round lands, any authenticated caller can read or cancel any job, build, log or artifact.
 
-## 3. Work packages
+### WP02 native sample app — never compiled, never reviewed
+
+`samples/android-native/` (Gradle 8.9, AGP 8.5.2, Kotlin 2.0.20, compileSdk 34, deep links `dfsample://route/{login,profile}`).
+- `gradle/wrapper/gradle-wrapper.jar` (43 KB binary) is unverified. sha256 `498495120a03b9a6ab5d155f5de3c8f0d986a449153702fb80fc80e134484f17`. Compare with the official Gradle 8.9 wrapper checksum before anyone runs `./gradlew`.
+- Needs a first compile (Android SDK was too slow to download) and a reviewer pass.
+
+## 2. Work packages
 
 | WP | Status |
 | --- | --- |
-| WP01, WP03, WP04, WP06, WP10 | On `main` |
-| WP05 | Ready to merge |
-| WP09 | Mid-fix |
-| WP02 sample app | `wp/02-native-sample-app` at `cde2618`; never compiled or reviewed (Android SDK download too slow) |
+| WP01, WP03, WP04, WP05, WP06, WP10 | On `main`, reviewed. Hardware items `needs hardware`. |
+| WP09 | On `main`, mid-fix (above) |
+| WP02 | On `main`, unreviewed (above) |
 | WP00 environment spike | Yours; hardware; blocks WP07 |
 | WP07 MAUI provider | Blocked on WP00 |
-| WP08 MCP server | Needs WP03 and WP05; can start once WP05 is on main |
-| WP11 onward | Needs WP05 and WP08; see `docs/PLAN.md` |
+| WP08 MCP server | Needs WP03 and WP05, both on `main`; can start now |
+| WP11 onward | Need WP05 and WP08; see `docs/PLAN.md` |
 
-## 4. Follow-ups from reviews (not started)
+## 3. Follow-ups from reviews (not started)
 
-- Flaky: `test_timeout_kills_grandchildren_too` (WP06, `tests/unit/test_build_process.py`); `test_timeout_kills_the_whole_process_group` and `test_cancellation_kills_the_process_group` (WP03, `tests/unit/adb/test_runner.py`). Intermittent `ProcessLookupError` under load.
-- WP05: open the journal directory once with `O_DIRECTORY|O_NOFOLLOW` and use `dir_fd`; replace the copied PNG decoder with a public WP10 one; mode check is exactly 0o700 (consider rejecting only group/other write bits); no minimum font scale on replay; landscape taps may be rejected by `wm size`; `DisplayGuard.restore`/`restore_pending` not wired into session release and start-up (WP04/WP08).
-- WP06: size cap is post-run only (quota'd filesystem needed); container uid must equal farm uid (hardware); failed `docker rm -f` is `TODO(WP-14)`; stored build logs are unredacted (WP09 redacts when serving).
-- WP10: `SqliteArtifactStore` takes a fifth arg `new_id` (wire `lambda: f"art-{uuid.uuid4().hex}"`); .NET, React Native and Flutter crash markers need hardware; crash events are untrusted evidence.
-- WP03 accepted risks: install TOCTOU; clone takeover of an unleased, unlisted record; quarantine DoS needs physical or network access.
-- `integrate.sh`: skip the `wp-ownership` hook on `integrate/...` or name the branch `architect/integrate-...`.
+- Flaky tests, intermittent `ProcessLookupError` under load: `tests/unit/test_build_process.py::test_timeout_kills_grandchildren_too` (WP06); `tests/unit/adb/test_runner.py::test_timeout_kills_the_whole_process_group` and `::test_cancellation_kills_the_process_group` (WP03). Fix before relying on CI.
+- WP05: open the journal directory once with `O_DIRECTORY|O_NOFOLLOW` and use `dir_fd` (check-then-open race); replace the copied PNG decoder with a public WP10 one; the mode check requires exactly 0o700 (consider rejecting only group/other write bits); no minimum font scale on journal replay; landscape taps may be rejected because `wm size` does not swap; `DisplayGuard.restore` and `restore_pending` are not wired into session release and start-up (WP04/WP08).
+- WP06: size cap is post-run only (needs a quota'd filesystem); container uid must equal farm uid (hardware); failed `docker rm -f` is `TODO(WP-14)`; stored build logs are unredacted, so whatever serves them must redact (WP09 does).
+- WP10: `SqliteArtifactStore` takes a fifth arg `new_id` (wire as `lambda: f"art-{uuid.uuid4().hex}"`); .NET, React Native and Flutter crash markers need hardware; crash events are untrusted evidence.
+- WP03 accepted risks: install TOCTOU (apk_root writable only by builder and farm); clone takeover of an unleased, unlisted record; quarantine DoS needs physical or network access.
+- Integration script: the `wp-ownership` pre-commit hook accepts only `wp/NN-*` and `architect/*` branch names, so name any integration branch `architect/integrate-<date>`. A v1 database with duplicate `adb_serial` values fails migration 2 until an operator removes them (see `docs/reports/WP-03.md`).
 
-## 5. Yours
+## 4. Yours
 
 - Hardware gates G1–G4 and WP00. Never mark hardware tests passed from fixtures.
 - Make the CI ownership job a required status check on `main`.
 - Pin the Dockerfile base-image digest (`@sha256:REPLACE_WITH_DIGEST`).
 - Operator setup: internal docker network and egress proxy; quota'd filesystem for `output_root`.
-- Replace synthetic fixtures with recordings (adb output, WP05 UI dumps from the sample app and a MAUI app; MAUI `AutomationId` to `content-desc` is a guess until WP00).
-- Optionally copy the skill-off keys into `~/.claude/settings.json`.
+- Replace synthetic fixtures with recordings: adb output, WP05 UI dumps from the sample app and a MAUI app. The MAUI `AutomationId` to `content-desc` mapping is a guess until WP00.
+- Optionally copy the skill-off keys (`find-skills`, `aws-core` plugin) into `~/.claude/settings.json`; they are in the project `.claude/settings.json`.
 - `Co-Authored-By` trailers: absent on later commits by your memory rule, present on earlier ones; left alone.
 
-## 6. Resume
+## 5. Resume
 
-1. Run the merge; confirm `git log --oneline main` shows both merge commits.
-2. Tag the contracts version.
-3. Resume WP09 from `../df-wp09` (rebase, finish section 2, review). WP08 can start in parallel once WP05 is on main.
-4. Per WP: builder in its own worktree, then reviewer plus security reviewer in parallel, one combined fix list, narrow delta review, you merge.
+1. Start WP09's ownership round from `main` in `../df-wp09` (new branch off `main`, since `wp/09-rest-api` is merged). WP08 can start in parallel.
+2. Per WP: builder in its own worktree, then reviewer plus security reviewer in parallel, one combined fix list, narrow delta review, you merge.
+3. Agents cannot run merges or edit on `main`. Create a branch for any doc edit, then fast-forward `main` yourself after the gate.
