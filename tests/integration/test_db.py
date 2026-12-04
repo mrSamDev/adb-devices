@@ -135,7 +135,7 @@ async def test_lease_refused_unless_available(db: aiosqlite.Connection, status: 
     await _add_device(db, "d-1", status=status)
     with pytest.raises(DeviceUnavailable) as caught:
         await acquire_lease(db, DeviceId("d-1"), SessionId("s-1"), EXPIRES)
-    assert caught.value.details == {"device_id": "d-1", "session_id": "s-1"}
+    assert caught.value.details == {"device_id": "d-1", "lease_id": "s-1"}
     assert await _lease_of(db, "d-1") == (status, None)
 
 

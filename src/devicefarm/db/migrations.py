@@ -20,7 +20,7 @@ CREATE TABLE devices (
     status TEXT NOT NULL
         CHECK (status IN ('available', 'leased', 'offline', 'unauthorized', 'maintenance')),
     health TEXT NOT NULL CHECK (health IN ('healthy', 'degraded', 'unhealthy')),
-    lease_id TEXT,
+    lease_id TEXT,  -- sessions.id of the holder; no FK so the lease can precede the row
     lease_expires_at TEXT,
     last_seen_at TEXT NOT NULL,
     CHECK ((lease_id IS NULL) = (lease_expires_at IS NULL))
