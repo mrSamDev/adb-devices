@@ -1,0 +1,19 @@
+# The example from docs/PLAN.md "Repo config".
+app:
+  framework: maui
+  package_id: com.example.myapp
+build:
+  provider: maui
+  project_file: src/MyApp/MyApp.csproj
+  target_framework: net9.0-android
+  timeout_seconds: 900
+navigation:
+  route_url: "myapp://debug/route/{route}"
+  paths_dir: .devicefarm/paths
+setup:
+  test_account: env:DF_TEST_ACCOUNT
+selectors:
+  test_id: auto
+inspectors: [uiautomator, webview]
+devices:
+  min_api_level: 29
