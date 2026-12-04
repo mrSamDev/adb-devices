@@ -15,8 +15,9 @@ from devicefarm.adb.parsers import (
     parse_devices_l,
     parse_getprop,
     parse_identity,
+    sanitize_text,
 )
-from devicefarm.contracts.errors import DeviceFarmError
+from devicefarm.contracts.errors import DeviceFarmError, DeviceUnavailable
 from devicefarm.contracts.ids import AdbSerial
 from devicefarm.contracts.models import AdbAddress, BatteryStatus, Device, DeviceInfo
 from devicefarm.contracts.protocols import AdbClient
@@ -40,6 +41,10 @@ class ReconcileReport:
 
     devices: tuple[Device, ...]
     unidentified: tuple[DeviceInfo, ...]
+
+
+def _shown(serial: str) -> str:
+    return sanitize_text(serial, 64)
 
 
 def health_of(battery: BatteryStatus) -> DeviceHealth:
@@ -109,12 +114,22 @@ class DiscoveryService:
                 await asyncio.wait_for(stop.wait(), interval_seconds)
 
     async def _observe(self, info: DeviceInfo, listed: frozenset[AdbSerial]) -> Device | None:
+        try:
+            return await self._observe_unguarded(info, listed)
+        except DeviceUnavailable as err:
+            await self._registry.quarantine_adb_serial(info.serial)
+            _log.warning("device_quarantined", code=err.code, serial=_shown(info.serial))
+            return None
+
+    async def _observe_unguarded(
+        self, info: DeviceInfo, listed: frozenset[AdbSerial]
+    ) -> Device | None:
         if info.state is not AdbConnectionState.DEVICE:
             return await self._registry.record_unreachable(info.serial, info.state)
         try:
             identity = parse_identity(parse_getprop(await self._adb.getprop(info.serial)))
         except DeviceFarmError as err:
-            _log.warning("identify_failed", serial=info.serial, code=err.code)
+            _log.warning("identify_failed", serial=_shown(info.serial), code=err.code)
             return await self._registry.record_unhealthy(info.serial)
         return await self._probe(info.serial, identity, listed)
 
@@ -124,7 +139,7 @@ class DiscoveryService:
         try:
             battery = await self._adb.battery_status(serial)
         except DeviceFarmError as err:
-            _log.warning("health_probe_failed", serial=serial, code=err.code)
+            _log.warning("health_probe_failed", serial=_shown(serial), code=err.code)
             return await self._registry.record_online(
                 identity, serial, DeviceHealth.UNHEALTHY, None, listed
             )

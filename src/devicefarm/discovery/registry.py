@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 import aiosqlite
 import structlog
 
-from devicefarm.adb.parsers import DeviceIdentity
+from devicefarm.adb.parsers import DeviceIdentity, sanitize_text
 from devicefarm.contracts.errors import DeviceUnavailable
 from devicefarm.contracts.ids import AdbSerial, DeviceId, SessionId
 from devicefarm.contracts.models import Device, Lease
@@ -80,24 +80,26 @@ class DeviceRegistry:
         """Insert or update the phone with this hardware serial.
 
         A changed `adb_serial` updates the existing record instead of adding one, but only
-        when the record's old transport is absent from `listed`. If it is still listed,
-        two phones claim one `ro.serialno` (a clone or a spoof): the record stays where
-        it is, goes to maintenance for an operator, and the newcomer is not registered.
+        when the record has no lease and its old transport is absent from `listed`. If the
+        old transport is still listed, or the record is leased, the record stays where it is,
+        goes to maintenance for an operator, and the newcomer is not registered: two phones
+        claim one `ro.serialno` (a clone or spoof), or one phone is on USB and wireless.
         """
         existing = await self._find_by_hardware_serial(identity.hardware_serial)
         if (
             existing is not None
             and existing.adb_serial != adb_serial
-            and existing.adb_serial in listed
+            and (existing.adb_serial in listed or existing.lease is not None)
         ):
             return await self._quarantine(existing, adb_serial)
         # A phone that comes back keeps its lease (status leased); maintenance is an operator
         # decision, so only an operator clears it.
         now = self._now()
         # devices.adb_serial has no UNIQUE constraint, so another record that still holds
-        # this address (its phone left) is moved off it here, in the same transaction.
+        # this address (its phone left) is moved off it here, in the same transaction. The `~`
+        # prefix is outside the adb serial alphabet, so no listed device can collide with it.
         await self._conn.execute(
-            "UPDATE devices SET adb_serial = 'lost:' || hardware_serial, "
+            "UPDATE devices SET adb_serial = '~lost:' || hardware_serial, "
             "status = CASE WHEN status = 'maintenance' THEN 'maintenance' ELSE 'offline' END "
             "WHERE adb_serial = ? AND hardware_serial != ?",
             (adb_serial, identity.hardware_serial),
@@ -166,6 +168,14 @@ class DeviceRegistry:
         )
         return await self._finish_update(device, AdbConnectionState.DEVICE)
 
+    async def quarantine_adb_serial(self, adb_serial: AdbSerial) -> None:
+        """Put every record holding `adb_serial` into maintenance for an operator."""
+        _log.warning("ambiguous_adb_serial", adb_serial=sanitize_text(adb_serial, 64))
+        await self._conn.execute(
+            "UPDATE devices SET status = 'maintenance' WHERE adb_serial = ?", (adb_serial,)
+        )
+        await self._conn.commit()
+
     async def mark_absent(self, listed: set[AdbSerial]) -> list[Device]:
         """Mark every record whose adb serial is not in `listed` offline."""
         gone = [d for d in await self.list_devices() if d.adb_serial not in listed]
@@ -203,8 +213,8 @@ class DeviceRegistry:
         _log.warning(
             "duplicate_hardware_serial",
             device_id=existing.id,
-            registered_adb_serial=existing.adb_serial,
-            claimant_adb_serial=claimant,
+            registered_adb_serial=sanitize_text(existing.adb_serial, 64),
+            claimant_adb_serial=sanitize_text(claimant, 64),
         )
         await self._conn.execute(
             "UPDATE devices SET status = 'maintenance', last_seen_at = ? WHERE id = ?",

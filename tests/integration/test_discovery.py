@@ -431,3 +431,83 @@ async def test_two_records_on_one_adb_serial_is_an_error_not_a_coin_flip(
     with pytest.raises(DeviceUnavailable):
         await registry.record_unreachable(AdbSerial("DUP"), AdbConnectionState.OFFLINE)
     assert {d.health for d in await registry.list_devices()} == {DeviceHealth.HEALTHY}
+
+
+async def test_hostile_serial_cannot_collide_with_the_marker_of_a_displaced_record(
+    adb: ScriptedAdb, discovery: DiscoveryService, registry: DeviceRegistry
+) -> None:
+    adb.listing = listing(f"{GALAXY} device")
+    await discovery.reconcile()
+    adb.phones[GALAXY] = load_phone("redmi_note_12")
+    await discovery.reconcile()
+    adb.listing = listing(f"{GALAXY} device", "lost:SYNTHGALAXY0001 offline", f"{PIXEL} device")
+
+    report = await discovery.reconcile()
+
+    assert {d.hardware_serial for d in report.devices} == {"SYNTHREDMI0001", "SYNTHPIXEL0001"}
+    assert [i.serial for i in report.unidentified] == ["lost:SYNTHGALAXY0001"]
+
+
+async def test_one_ambiguous_record_does_not_abort_the_pass_for_other_phones(
+    adb: ScriptedAdb,
+    discovery: DiscoveryService,
+    registry: DeviceRegistry,
+    db: aiosqlite.Connection,
+) -> None:
+    for serial in ("A", "B"):
+        await db.execute(
+            "INSERT INTO devices (id, hardware_serial, adb_serial, model, manufacturer, "
+            "api_level, abi, status, health, last_seen_at) "
+            "VALUES (?, ?, 'DUP', 'm', 'x', 34, 'arm64-v8a', 'available', 'healthy', "
+            "'2026-12-04T09:00:00+00:00')",
+            (serial, serial),
+        )
+    await db.commit()
+    adb.listing = listing("DUP offline", f"{PIXEL} device")
+
+    report = await discovery.reconcile()
+
+    status = {d.hardware_serial: d.status for d in await registry.list_devices()}
+    assert status["A"] is DeviceStatus.MAINTENANCE
+    assert status["B"] is DeviceStatus.MAINTENANCE
+    assert status["SYNTHPIXEL0001"] is DeviceStatus.AVAILABLE
+    assert [d.hardware_serial for d in report.devices] == ["SYNTHPIXEL0001"]
+
+
+async def test_a_leased_record_never_moves_even_when_its_old_transport_is_gone(
+    adb: ScriptedAdb,
+    discovery: DiscoveryService,
+    registry: DeviceRegistry,
+    db: aiosqlite.Connection,
+    clock: FakeClock,
+) -> None:
+    adb.listing = listing(f"{GALAXY} device")
+    await discovery.reconcile()
+    await acquire_lease(
+        db, DeviceId("SYNTHGALAXY0001"), SessionId("s-9"), clock.now() + timedelta(minutes=15)
+    )
+    clone = AdbSerial("192.168.50.99:40000")
+    adb.phones[clone] = load_phone("galaxy_a35")
+    adb.listing = listing(f"{clone} device")
+
+    await discovery.reconcile()
+
+    [device] = await registry.list_devices()
+    assert device.adb_serial == GALAXY
+    assert device.status is DeviceStatus.MAINTENANCE
+    assert device.lease is not None
+    assert device.lease.lease_id == "s-9"
+
+
+async def test_the_same_phone_on_usb_and_wireless_is_quarantined(
+    adb: ScriptedAdb, discovery: DiscoveryService, registry: DeviceRegistry
+) -> None:
+    wireless = AdbSerial("192.168.50.55:40001")
+    adb.phones[wireless] = adb.phones[PIXEL]
+    adb.listing = listing(f"{PIXEL} device", f"{wireless} device")
+
+    await discovery.reconcile()
+
+    [device] = await registry.list_devices()
+    assert device.adb_serial == PIXEL
+    assert device.status is DeviceStatus.MAINTENANCE
