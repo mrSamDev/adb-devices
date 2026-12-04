@@ -7,8 +7,8 @@ accepts a shell string or an arbitrary adb subcommand.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
-import re
 import signal
 from asyncio.subprocess import PIPE
 from collections.abc import Mapping
@@ -19,7 +19,7 @@ from typing import Final, Protocol
 
 import structlog
 
-from devicefarm.adb.parsers import sanitize_text
+from devicefarm.adb.parsers import ADB_SERIAL, sanitize_text
 from devicefarm.contracts.errors import AdbCommandFailed, AdbTimeout
 from devicefarm.contracts.ids import AdbSerial
 
@@ -30,11 +30,20 @@ DEFAULT_MAX_STDOUT_BYTES: Final = 32 * 1024 * 1024
 DEFAULT_MAX_STDERR_BYTES: Final = 64 * 1024
 REAP_TIMEOUT_SECONDS: Final = 2.0
 _ERROR_STDERR_CHARS: Final = 300
-_ENV_ALLOWED: Final = frozenset({"PATH", "HOME"})
+# Explicit, so ANDROID_SERIAL (retargets every command) and signing/keystore variables
+# in the farm's environment never reach adb.
+_ENV_ALLOWED: Final = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "ANDROID_ADB_SERVER_PORT",
+        "ANDROID_ADB_SERVER_ADDRESS",
+        "ANDROID_HOME",
+        "ANDROID_SDK_ROOT",
+        "ANDROID_USER_HOME",
+    }
+)
 _READ_CHUNK_BYTES: Final = 64 * 1024
-# A leading letter or digit keeps a serial from being read as an adb flag; the rest covers
-# USB serials, ip:port and mDNS names (`adb-XXXX._adb-tls-connect._tcp`).
-_SERIAL: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\-]*$")
 
 
 class AdbOperation(StrEnum):
@@ -84,8 +93,9 @@ class SubprocessRunner:
         adb_path: The adb executable.
         max_stdout_bytes: Larger output fails the command and kills the process.
         max_stderr_bytes: Stderr beyond this is discarded.
-        environ: Source for the child's environment; only PATH, HOME and `ANDROID_*` are
-            passed on, so tokens and credentials in the farm's environment never reach adb.
+        environ: Source for the child's environment; only PATH, HOME and a fixed list of
+            ANDROID_* variables are passed on, so tokens and credentials in the farm's
+            environment never reach adb.
     """
 
     def __init__(
@@ -96,11 +106,7 @@ class SubprocessRunner:
         max_stderr_bytes: int = DEFAULT_MAX_STDERR_BYTES,
     ) -> None:
         self._adb_path = adb_path
-        self._env = {
-            key: value
-            for key, value in environ.items()
-            if key in _ENV_ALLOWED or key.startswith("ANDROID_")
-        }
+        self._env = {key: value for key, value in environ.items() if key in _ENV_ALLOWED}
         self._max_stdout_bytes = max_stdout_bytes
         self._max_stderr_bytes = max_stderr_bytes
 
@@ -148,7 +154,7 @@ class SubprocessRunner:
             )
         argv = [str(self._adb_path)]
         if command.serial is not None:
-            if not _SERIAL.fullmatch(command.serial):
+            if not ADB_SERIAL.fullmatch(command.serial):
                 raise AdbCommandFailed(
                     "adb serial must start with a letter or digit and contain only "
                     "letters, digits and . _ : -",
@@ -208,7 +214,8 @@ async def _kill_group(process: asyncio.subprocess.Process) -> None:
     """
     try:
         if process.returncode is None:
-            os.killpg(process.pid, signal.SIGKILL)
+            with contextlib.suppress(ProcessLookupError):  # group already gone
+                os.killpg(process.pid, signal.SIGKILL)
             try:
                 async with asyncio.timeout(REAP_TIMEOUT_SECONDS):
                     async with asyncio.TaskGroup() as group:

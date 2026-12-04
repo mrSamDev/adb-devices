@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import stat
+import sys
 from pathlib import Path
 
 import pytest
@@ -185,3 +186,53 @@ async def test_stderr_in_errors_has_control_characters_removed(tmp_path: Path) -
         await runner.run(AdbCommand(AdbOperation.DEVICES, timeout_seconds=5))
     assert "\x1b" not in err.value.message
     assert "\n" not in err.value.message
+
+
+async def test_runner_environment_is_an_explicit_allowlist(tmp_path: Path) -> None:
+    runner = SubprocessRunner(
+        script(tmp_path, "env\n"),
+        environ={
+            "PATH": os.environ["PATH"],
+            "ANDROID_HOME": "/sdk",
+            "ANDROID_SDK_ROOT": "/sdk",
+            "ANDROID_USER_HOME": "/u",
+            "ANDROID_ADB_SERVER_ADDRESS": "127.0.0.1",
+            "ANDROID_ADB_SERVER_PORT": "5038",
+            "ANDROID_SERIAL": "SYNTH",
+            "ANDROID_KEYSTORE_PASSWORD": "hunter2",
+        },
+    )
+    out = await runner.run(AdbCommand(AdbOperation.DEVICES, timeout_seconds=5))
+    names = {line.partition("=")[0] for line in out.decode().splitlines()}
+    assert "ANDROID_SERIAL" not in names
+    assert "ANDROID_KEYSTORE_PASSWORD" not in names
+    assert {
+        "ANDROID_HOME",
+        "ANDROID_SDK_ROOT",
+        "ANDROID_USER_HOME",
+        "ANDROID_ADB_SERVER_ADDRESS",
+        "ANDROID_ADB_SERVER_PORT",
+    } <= names
+
+
+async def test_a_vanished_process_group_does_not_mask_the_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_killpg = os.killpg
+
+    def killpg_then_lose_the_race(pgid: int, sig: int) -> None:
+        real_killpg(pgid, sig)
+        raise ProcessLookupError
+
+    monkeypatch.setattr("devicefarm.adb.runner.os.killpg", killpg_then_lose_the_race)
+    runner = runner_for(script(tmp_path, "sleep 60\n"))
+    with pytest.raises(AdbTimeout):
+        await runner.run(AdbCommand(AdbOperation.DEVICES, timeout_seconds=0.5))
+
+
+async def test_asyncio_still_exposes_the_pipe_transport_the_runner_closes() -> None:
+    process = await asyncio.create_subprocess_exec(sys.executable, "-c", "pass")
+    try:
+        assert callable(process._transport.close)  # type: ignore[attr-defined]  # what the runner relies on
+    finally:
+        await process.wait()
