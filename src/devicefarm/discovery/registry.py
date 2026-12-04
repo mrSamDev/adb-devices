@@ -100,8 +100,8 @@ class DeviceRegistry:
         # A phone that comes back keeps its lease (status leased); maintenance is an operator
         # decision, so only an operator clears it.
         now = self._now()
-        # devices.adb_serial has no UNIQUE constraint, so another record that still holds
-        # this address (its phone left) is moved off it here, in the same transaction. The `~`
+        # devices.adb_serial is UNIQUE, so another record that still holds this address
+        # (its phone left) must be moved off it first, in the same transaction. The `~`
         # prefix is outside the adb serial alphabet, so no listed device can collide with it.
         await self._conn.execute(
             "UPDATE devices SET adb_serial = '~lost:' || hardware_serial, "
@@ -144,9 +144,6 @@ class DeviceRegistry:
         `state` must be OFFLINE or UNAUTHORIZED. Returns None when no record has that
         serial: an unauthorized phone cannot be read, so its hardware serial is unknown
         and it cannot be registered yet.
-
-        Raises:
-            DeviceUnavailable: More than one record holds `adb_serial`.
         """
         device = await self._find_by_adb_serial(adb_serial)
         if device is None:
@@ -159,11 +156,7 @@ class DeviceRegistry:
         return await self._finish_update(device, state)
 
     async def record_unhealthy(self, adb_serial: AdbSerial) -> Device | None:
-        """Mark the known phone at `adb_serial` unhealthy; None when it is unknown.
-
-        Raises:
-            DeviceUnavailable: More than one record holds `adb_serial`.
-        """
+        """Mark the known phone at `adb_serial` unhealthy; None when it is unknown."""
         device = await self._find_by_adb_serial(adb_serial)
         if device is None:
             return None
@@ -175,7 +168,6 @@ class DeviceRegistry:
 
     async def quarantine_adb_serial(self, adb_serial: AdbSerial) -> None:
         """Put every record holding `adb_serial` into maintenance for an operator."""
-        _log.warning("ambiguous_adb_serial", adb_serial=sanitize_text(adb_serial, 64))
         await self._conn.execute(
             "UPDATE devices SET status = 'maintenance' WHERE adb_serial = ?", (adb_serial,)
         )
@@ -199,14 +191,8 @@ class DeviceRegistry:
         async with self._conn.execute(
             _SELECT_ALL + "WHERE adb_serial = ?", (adb_serial,)
         ) as cursor:
-            rows = list(await cursor.fetchall())
-        if len(rows) > 1:
-            raise DeviceUnavailable(
-                f"{len(rows)} device records hold adb serial {adb_serial}; "
-                "an operator must resolve the duplicate before this phone can be tracked",
-                {"adb_serial": adb_serial},
-            )
-        return _device_from_row(rows[0]) if rows else None
+            row = await cursor.fetchone()
+        return _device_from_row(row) if row is not None else None
 
     async def _finish_update(self, device: Device, state: AdbConnectionState) -> Device:
         updated = await self._get_by_hardware_serial(device.hardware_serial)

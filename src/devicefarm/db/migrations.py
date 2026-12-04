@@ -115,10 +115,10 @@ CREATE TABLE audit_events (
 );
 """
 
+# adb_serial is NOT NULL, so an unregistered phone has no row; a displaced holder keeps
+# a placeholder (`~lost:<hardware_serial>`) that is unique per hardware serial.
 V2_UNIQUE_ADB_SERIAL: Final = """
 CREATE UNIQUE INDEX devices_adb_serial_unique ON devices (adb_serial);
 """
-# adb_serial is NOT NULL, so an unregistered phone has no row; a displaced holder keeps
-# a placeholder (`~lost:<hardware_serial>`) that is unique per hardware serial.
 
 MIGRATIONS: Final[tuple[str, ...]] = (V1_INITIAL, V2_UNIQUE_ADB_SERIAL)
