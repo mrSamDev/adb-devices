@@ -78,7 +78,7 @@ async def test_migrate_creates_plan_tables_in_wal_mode(db: aiosqlite.Connection)
 async def test_migrate_is_idempotent(db: aiosqlite.Connection) -> None:
     assert await migrate(db) == len(MIGRATIONS)
     async with db.execute("SELECT version FROM schema_migrations") as cur:
-        assert await cur.fetchall() == [(1,), (2,)]
+        assert await cur.fetchall() == [(1,), (2,), (3,)]
 
 
 async def test_failed_migration_rolls_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -248,3 +248,33 @@ async def test_unique_migration_fails_loudly_on_existing_duplicates(tmp_path: Pa
     async with conn.execute("SELECT MAX(version) FROM schema_migrations") as cur:
         assert await cur.fetchone() == (1,)
     await conn.close()
+
+
+async def test_job_owner_migration_tags_existing_jobs_and_keeps_them(tmp_path: Path) -> None:
+    conn = await _v1_database(tmp_path / "farm.db", [])
+    await conn.execute("INSERT INTO schema_migrations (version) VALUES (2)")
+    await conn.execute(MIGRATIONS[1])
+    await conn.execute(
+        "INSERT INTO jobs (id, kind, state, created_at) VALUES"
+        " ('j1', 'build', 'queued', '2026-12-04T09:00:00+00:00')"
+    )
+    await conn.commit()
+
+    assert await migrate(conn) == 3
+
+    async with conn.execute("SELECT id, state, owner, payload_json FROM jobs") as cur:
+        assert await cur.fetchall() == [("j1", "queued", "~unowned", None)]
+    await conn.close()
+
+
+async def test_fresh_database_stores_job_owner_and_payload(db: aiosqlite.Connection) -> None:
+    await db.execute(
+        "INSERT INTO jobs (id, kind, state, created_at, owner, payload_json) VALUES"
+        " ('j1', 'build', 'queued', '2026-12-04T09:00:00+00:00', 'alice',"
+        " '{\"timeout_seconds\": 60}')"
+    )
+    await db.commit()
+    async with db.execute("SELECT owner, payload_json FROM jobs") as cur:
+        assert await cur.fetchall() == [("alice", '{"timeout_seconds": 60}')]
+    async with db.execute("PRAGMA table_info(builds)") as cur:
+        assert "owner" not in {row[1] for row in await cur.fetchall()}

@@ -121,4 +121,16 @@ V2_UNIQUE_ADB_SERIAL: Final = """
 CREATE UNIQUE INDEX devices_adb_serial_unique ON devices (adb_serial);
 """
 
-MIGRATIONS: Final[tuple[str, ...]] = (V1_INITIAL, V2_UNIQUE_ADB_SERIAL)
+# Jobs and builds are owned by the authenticated caller; a build's owner is its job's owner,
+# so `builds` gets no column of its own. SQLite cannot add a NOT NULL column without a
+# default, so jobs that predate this migration are tagged with the placeholder `~unowned`
+# (outside any caller-name alphabet a token can produce), which no caller matches. Writers
+# must still pass `owner` explicitly. `payload_json` keeps the request parameters
+# (timeout_seconds, project_file, target_framework) so queued jobs survive a restart.
+V3_JOB_OWNER_AND_PAYLOAD: Final = """
+ALTER TABLE jobs ADD COLUMN owner TEXT NOT NULL DEFAULT '~unowned';
+ALTER TABLE jobs ADD COLUMN payload_json TEXT;
+CREATE INDEX jobs_by_owner ON jobs (owner, created_at);
+"""
+
+MIGRATIONS: Final[tuple[str, ...]] = (V1_INITIAL, V2_UNIQUE_ADB_SERIAL, V3_JOB_OWNER_AND_PAYLOAD)
