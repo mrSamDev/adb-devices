@@ -224,6 +224,7 @@ async def test_startup_failure_leaves_no_connection_open(
 async def queue_while_stopped(cfg: ServerConfig, clock: FakeClock, owner: str) -> tuple[str, str]:
     """Leave a queued job in the farm database the way a stopped process would."""
     cfg.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.close(os.open(cfg.data_dir / "devicefarm.db", os.O_CREAT | os.O_WRONLY, 0o600))
     conn = await open_database(cfg.data_dir / "devicefarm.db")
     try:
         await migrate(conn)
@@ -386,7 +387,47 @@ async def test_token_mapping_changed_after_create_app_changes_nothing(
     assert callers == {"alice", "bob"}
 
 
-def test_config_bounds_reject_values_that_would_overflow_at_startup(tmp_path: Path) -> None:
-    for field in ("workers", "max_queued", "max_active_per_caller", "lease_ttl_seconds"):
-        with pytest.raises(ValidationError):
-            ServerConfig(tokens=TOKENS, data_dir=tmp_path, **{field: 10**12})
+@pytest.mark.parametrize(
+    ("field", "upper"),
+    [
+        ("workers", 64),
+        ("max_queued", 10_000),
+        ("max_active_per_caller", 1_000),
+        ("lease_ttl_seconds", 86_400),
+    ],
+)
+def test_config_bounds_accept_the_limit_and_reject_one_past_it(
+    field: str, upper: int, tmp_path: Path
+) -> None:
+    assert getattr(ServerConfig(tokens=TOKENS, data_dir=tmp_path, **{field: upper}), field) == upper
+    with pytest.raises(ValidationError):
+        ServerConfig(tokens=TOKENS, data_dir=tmp_path, **{field: upper + 1})
+    with pytest.raises(ValidationError):
+        ServerConfig(tokens=TOKENS, data_dir=tmp_path, **{field: 0})
+
+
+async def test_dangling_symlink_in_place_of_the_database_is_refused(
+    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
+) -> None:
+    cfg = config(tmp_path)
+    cfg.data_dir.mkdir(mode=0o700)
+    target = tmp_path / "attacker-chosen.db"
+    (cfg.data_dir / "devicefarm.db").symlink_to(target)
+    app, _ = build_app(cfg, clock, fake_adb)
+    with pytest.raises(ConfigInvalid, match=r"devicefarm\.db"):
+        await start_and_stop(app)
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("suffix", ["", "-wal", "-shm"])
+async def test_existing_database_file_open_to_others_is_refused(
+    suffix: str, tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
+) -> None:
+    cfg = config(tmp_path)
+    cfg.data_dir.mkdir(mode=0o700)
+    existing = cfg.data_dir / f"devicefarm.db{suffix}"
+    existing.write_bytes(b"")
+    existing.chmod(0o644)
+    app, _ = build_app(cfg, clock, fake_adb)
+    with pytest.raises(ConfigInvalid, match="chmod 600"):
+        await start_and_stop(app)

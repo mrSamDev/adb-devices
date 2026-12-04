@@ -180,7 +180,12 @@ def _prepare_output_root(output_root: Path, euid: int) -> Path:
 
 
 def _prepare_data_dir(configured: Path, euid: int) -> Path:
-    """Resolve `configured`; refuse it unless it is private to the farm user and outside git."""
+    """Resolve `configured`; refuse it unless it is private to the farm user and outside git.
+
+    A path inside a worktree is refused before anything is created. A directory that already
+    exists with the wrong owner or mode is refused before any file is created in it. Checks on
+    ancestors (`require_private_root`) run later, so those refusals can leave `data_dir`.
+    """
     data_dir = configured.resolve()
     worktree = enclosing_worktree(data_dir)
     if worktree is not None:
@@ -201,9 +206,31 @@ def _prepare_data_dir(configured: Path, euid: int) -> Path:
     return data_dir
 
 
+def _require_private_database_files(path: Path) -> None:
+    for candidate in (path, *(path.with_name(path.name + suffix) for suffix in ("-wal", "-shm"))):
+        try:
+            mode = candidate.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if mode & 0o077:
+            raise ConfigInvalid(
+                f"{candidate} is accessible to group or others; run chmod 600 on it "
+                "(a symlink is refused too: remove it)",
+                {"path": str(candidate)},
+            )
+
+
 async def _open(stack: AsyncExitStack, path: Path) -> aiosqlite.Connection:
-    # SQLite gives the -wal and -shm files the main file's mode, so create it 0600 first.
-    os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
+    _require_private_database_files(path)
+    flags = os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        # SQLite gives the -wal and -shm files the main file's mode, so create it 0600 first.
+        os.close(os.open(path, flags, 0o600))
+    except OSError as err:
+        raise ConfigInvalid(
+            f"cannot create the database {path}: {err.strerror}; remove it if it is a symlink",
+            {"path": str(path)},
+        ) from err
     conn = await open_database(path)
     stack.push_async_callback(conn.close)
     return conn
