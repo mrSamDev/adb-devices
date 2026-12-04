@@ -83,6 +83,7 @@ def test_every_token_is_compared_even_after_a_match(monkeypatch: pytest.MonkeyPa
         "~alice",
         "",
         "Alice",
+        "alice\n",
         "-alice",
         ".alice",
         "al ice",
