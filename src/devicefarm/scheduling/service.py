@@ -120,7 +120,16 @@ class LeaseService:
         try:
             await self._open_session(session_id, lease, request.owner)
         except BaseException:
-            await self._free_device(lease.device_id, session_id, DeviceStatus.AVAILABLE)
+            # The original failure (or cancellation) must reach the caller, not a
+            # secondary one from freeing the device.
+            try:
+                await self._free_device(lease.device_id, session_id, DeviceStatus.AVAILABLE)
+            except DeviceFarmError:
+                # TODO(WP-14): reconcile devices left leased without an active session.
+                logger.exception(
+                    "could not free device after failed reservation",
+                    extra={"session_id": session_id, "device_id": lease.device_id},
+                )
             raise
         return session_id, lease
 
@@ -149,12 +158,13 @@ class LeaseService:
                 (_utc_text(expires_at), session_id),
             )
             row = await device.fetchone()
+            if row is None:
+                await self._conn.rollback()
+                raise DeviceFarmError(
+                    f"session {session_id} is active but holds no device lease",
+                    {"session_id": session_id},
+                )
             await self._conn.commit()
-        if row is None:
-            raise DeviceFarmError(
-                f"session {session_id} is active but holds no device lease",
-                {"session_id": session_id},
-            )
         return Lease(device_id=DeviceId(row[0]), lease_id=session_id, expires_at=expires_at)
 
     async def release(self, session_id: SessionId) -> DeviceStatus:
@@ -200,6 +210,7 @@ class LeaseService:
                 f"session {session_id} already ended; nothing to release",
                 {"session_id": session_id},
             )
+        # TODO(WP-14): a crash here leaves the device leased to an ended session.
         # Maintenance until every hook succeeded, so a crash or cancellation mid-cleanup
         # never returns a half-restored phone to the pool.
         status = DeviceStatus.MAINTENANCE

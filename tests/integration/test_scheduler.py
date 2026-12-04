@@ -422,3 +422,49 @@ async def test_failed_session_insert_frees_the_device(
     with pytest.raises(DeviceFarmError):
         await service.reserve(LeaseRequest(owner="b", device_id=device_id("pixel_7")))
     assert await device_row(conn, device_id("pixel_7")) == ("available", None)
+
+
+async def test_release_refuses_to_free_a_device_leased_by_another_session(
+    conn: aiosqlite.Connection, fake_adb: FakeAdbClient, clock: FakeClock
+) -> None:
+    service = make_service(conn, fake_adb, clock)
+    session, _ = await service.reserve(LeaseRequest(owner="a", device_id=device_id("pixel_7")))
+    await conn.execute("UPDATE devices SET lease_id = 'other' WHERE id = 'dev-pixel_7'")
+    await conn.commit()
+    with pytest.raises(DeviceFarmError) as raised:
+        await service.release(session)
+    assert raised.value.details["device_id"] == "dev-pixel_7"
+    assert (await device_row(conn, device_id("pixel_7")))[1] == "other"
+
+
+async def test_heartbeat_without_device_lease_keeps_session_expiry(
+    conn: aiosqlite.Connection, fake_adb: FakeAdbClient, clock: FakeClock
+) -> None:
+    service = make_service(conn, fake_adb, clock)
+    session, lease = await service.reserve(LeaseRequest(owner="a", device_id=device_id("pixel_7")))
+    await conn.execute("UPDATE devices SET lease_id = NULL, lease_expires_at = NULL")
+    await conn.commit()
+    clock.advance(timedelta(minutes=5))
+    with pytest.raises(DeviceFarmError):
+        await service.heartbeat(session)
+    async with conn.execute("SELECT expires_at FROM sessions WHERE id = ?", (session,)) as cur:
+        row = await cur.fetchone()
+    assert row is not None
+    assert row[0] == lease.expires_at.isoformat()
+
+
+async def test_reserve_keeps_original_error_when_cleanup_also_fails(
+    conn: aiosqlite.Connection, fake_adb: FakeAdbClient, clock: FakeClock
+) -> None:
+    service = make_service(conn, fake_adb, clock, new_session_id=lambda: SessionId("dup"))
+    await service.reserve(LeaseRequest(owner="a", device_id=device_id("pixel_7")))
+    await conn.execute(
+        "UPDATE devices SET status = 'available', lease_id = NULL, lease_expires_at = NULL"
+    )
+    await conn.execute(
+        "CREATE TRIGGER no_free BEFORE UPDATE OF lease_id ON devices "
+        "WHEN NEW.lease_id IS NULL BEGIN SELECT RAISE(ABORT, 'locked'); END"
+    )
+    await conn.commit()
+    with pytest.raises(DeviceFarmError, match="session open"):
+        await service.reserve(LeaseRequest(owner="b", device_id=device_id("pixel_7")))
