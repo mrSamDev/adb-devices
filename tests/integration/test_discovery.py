@@ -8,10 +8,10 @@ from pathlib import Path
 import aiosqlite
 import pytest
 
-from devicefarm.contracts.errors import AdbCommandFailed, DeviceUnavailable
+from devicefarm.contracts.errors import AdbCommandFailed
 from devicefarm.contracts.ids import AdbSerial, DeviceId, SessionId
 from devicefarm.contracts.models import AdbAddress, BatteryStatus
-from devicefarm.contracts.states import AdbConnectionState, DeviceHealth, DeviceStatus
+from devicefarm.contracts.states import DeviceHealth, DeviceStatus
 from devicefarm.db.connection import migrate, open_database
 from devicefarm.db.leases import acquire_lease
 from devicefarm.discovery.registry import DeviceRegistry
@@ -412,27 +412,6 @@ async def test_a_phone_taking_an_address_another_phone_held_does_not_leave_it_av
     assert devices["SYNTHGALAXY0001"].health is DeviceHealth.HEALTHY
 
 
-async def test_two_records_on_one_adb_serial_is_an_error_not_a_coin_flip(
-    registry: DeviceRegistry, db: aiosqlite.Connection
-) -> None:
-    for serial in ("A", "B"):
-        await db.execute(
-            "INSERT INTO devices (id, hardware_serial, adb_serial, model, manufacturer, "
-            "api_level, abi, status, health, last_seen_at) "
-            "VALUES (?, ?, 'DUP', 'm', 'x', 34, 'arm64-v8a', 'available', 'healthy', "
-            "'2026-12-04T09:00:00+00:00')",
-            (serial, serial),
-        )
-    await db.commit()
-
-    with pytest.raises(DeviceUnavailable) as err:
-        await registry.record_unhealthy(AdbSerial("DUP"))
-    assert err.value.details["adb_serial"] == "DUP"
-    with pytest.raises(DeviceUnavailable):
-        await registry.record_unreachable(AdbSerial("DUP"), AdbConnectionState.OFFLINE)
-    assert {d.health for d in await registry.list_devices()} == {DeviceHealth.HEALTHY}
-
-
 async def test_hostile_serial_cannot_collide_with_the_marker_of_a_displaced_record(
     adb: ScriptedAdb, discovery: DiscoveryService, registry: DeviceRegistry
 ) -> None:
@@ -446,32 +425,6 @@ async def test_hostile_serial_cannot_collide_with_the_marker_of_a_displaced_reco
 
     assert {d.hardware_serial for d in report.devices} == {"SYNTHREDMI0001", "SYNTHPIXEL0001"}
     assert [i.serial for i in report.unidentified] == ["lost:SYNTHGALAXY0001"]
-
-
-async def test_one_ambiguous_record_does_not_abort_the_pass_for_other_phones(
-    adb: ScriptedAdb,
-    discovery: DiscoveryService,
-    registry: DeviceRegistry,
-    db: aiosqlite.Connection,
-) -> None:
-    for serial in ("A", "B"):
-        await db.execute(
-            "INSERT INTO devices (id, hardware_serial, adb_serial, model, manufacturer, "
-            "api_level, abi, status, health, last_seen_at) "
-            "VALUES (?, ?, 'DUP', 'm', 'x', 34, 'arm64-v8a', 'available', 'healthy', "
-            "'2026-12-04T09:00:00+00:00')",
-            (serial, serial),
-        )
-    await db.commit()
-    adb.listing = listing("DUP offline", f"{PIXEL} device")
-
-    report = await discovery.reconcile()
-
-    status = {d.hardware_serial: d.status for d in await registry.list_devices()}
-    assert status["A"] is DeviceStatus.MAINTENANCE
-    assert status["B"] is DeviceStatus.MAINTENANCE
-    assert status["SYNTHPIXEL0001"] is DeviceStatus.AVAILABLE
-    assert [d.hardware_serial for d in report.devices] == ["SYNTHPIXEL0001"]
 
 
 async def test_a_leased_record_never_moves_even_when_its_old_transport_is_gone(

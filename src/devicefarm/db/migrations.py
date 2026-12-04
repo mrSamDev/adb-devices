@@ -115,4 +115,23 @@ CREATE TABLE audit_events (
 );
 """
 
-MIGRATIONS: Final[tuple[str, ...]] = (V1_INITIAL,)
+# adb_serial is NOT NULL, so an unregistered phone has no row; a displaced holder keeps
+# a placeholder (`~lost:<hardware_serial>`) that is unique per hardware serial.
+V2_UNIQUE_ADB_SERIAL: Final = """
+CREATE UNIQUE INDEX devices_adb_serial_unique ON devices (adb_serial);
+"""
+
+# Jobs and builds are owned by the authenticated caller; a build's owner is its job's owner,
+# so `builds` gets no column of its own. SQLite cannot add a NOT NULL column without a
+# default, so jobs that predate this migration are tagged with the placeholder `~unowned`.
+# No caller can match it only if the authenticator rejects caller names that start with `~`
+# (the reserved-prefix idea of `~lost:`); that rule lives in the authenticator, not here.
+# Writers must still pass `owner` explicitly. `payload_json` keeps the request parameters
+# (timeout_seconds, project_file, target_framework) so queued jobs survive a restart.
+V3_JOB_OWNER_AND_PAYLOAD: Final = """
+ALTER TABLE jobs ADD COLUMN owner TEXT NOT NULL DEFAULT '~unowned';
+ALTER TABLE jobs ADD COLUMN payload_json TEXT;
+CREATE INDEX jobs_by_owner ON jobs (owner, created_at);
+"""
+
+MIGRATIONS: Final[tuple[str, ...]] = (V1_INITIAL, V2_UNIQUE_ADB_SERIAL, V3_JOB_OWNER_AND_PAYLOAD)

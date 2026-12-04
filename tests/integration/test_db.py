@@ -18,6 +18,7 @@ from devicefarm.contracts.states import DeviceHealth, DeviceStatus, JobState, Se
 from devicefarm.db import connection
 from devicefarm.db.connection import migrate, open_database
 from devicefarm.db.leases import acquire_lease
+from devicefarm.db.migrations import MIGRATIONS
 
 pytestmark = pytest.mark.integration
 
@@ -75,9 +76,9 @@ async def test_migrate_creates_plan_tables_in_wal_mode(db: aiosqlite.Connection)
 
 
 async def test_migrate_is_idempotent(db: aiosqlite.Connection) -> None:
-    assert await migrate(db) == 1
+    assert await migrate(db) == len(MIGRATIONS)
     async with db.execute("SELECT version FROM schema_migrations") as cur:
-        assert await cur.fetchall() == [(1,)]
+        assert await cur.fetchall() == [(1,), (2,), (3,)]
 
 
 async def test_failed_migration_rolls_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -203,3 +204,84 @@ async def test_50_concurrent_reservations_never_double_lease(
     async with db.execute("SELECT lease_id FROM devices WHERE status = 'leased'") as cur:
         lease_ids = [r[0] for r in await cur.fetchall()]
     assert len(lease_ids) == device_count == len(set(lease_ids))
+
+
+async def test_adb_serial_is_unique(db: aiosqlite.Connection) -> None:
+    await _add_device(db, "a")
+    with pytest.raises(sqlite3.IntegrityError, match=r"devices\.adb_serial"):
+        await db.execute(
+            "INSERT INTO devices (id, hardware_serial, adb_serial, model, manufacturer,"
+            " api_level, abi, status, health, last_seen_at) VALUES ('b', 'HW-B', 'SYNTH-a',"
+            " 'Pixel 7', 'Google', 34, 'arm64-v8a', 'available', 'healthy',"
+            " '2026-12-04T09:00:00+00:00')"
+        )
+
+
+async def _v1_database(path: Path, adb_serials: list[str]) -> aiosqlite.Connection:
+    conn = await open_database(path)
+    await conn.executescript(MIGRATIONS[0])
+    await conn.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)")
+    await conn.execute("INSERT INTO schema_migrations (version) VALUES (1)")
+    for index, serial in enumerate(adb_serials):
+        await conn.execute(
+            "INSERT INTO devices (id, hardware_serial, adb_serial, model, manufacturer,"
+            " api_level, abi, status, health, last_seen_at) VALUES (?, ?, ?, 'Pixel 7',"
+            " 'Google', 34, 'arm64-v8a', 'available', 'healthy', '2026-12-04T09:00:00+00:00')",
+            (f"d{index}", f"HW-{index}", serial),
+        )
+    await conn.commit()
+    return conn
+
+
+async def test_unique_migration_applies_to_existing_distinct_rows(tmp_path: Path) -> None:
+    conn = await _v1_database(tmp_path / "farm.db", ["SYNTH-1", "~lost:HW-0"])
+    assert await migrate(conn) == len(MIGRATIONS)
+    async with conn.execute("SELECT COUNT(*) FROM devices") as cur:
+        assert await cur.fetchone() == (2,)
+    await conn.close()
+
+
+async def test_unique_migration_fails_loudly_on_existing_duplicates(tmp_path: Path) -> None:
+    conn = await _v1_database(tmp_path / "farm.db", ["SYNTH-1", "SYNTH-1"])
+    with pytest.raises(sqlite3.IntegrityError, match=r"devices\.adb_serial"):
+        await migrate(conn)
+    async with conn.execute("SELECT MAX(version) FROM schema_migrations") as cur:
+        assert await cur.fetchone() == (1,)
+    await conn.close()
+
+
+async def test_job_owner_migration_tags_existing_jobs_and_keeps_them(tmp_path: Path) -> None:
+    conn = await _v1_database(tmp_path / "farm.db", [])
+    await conn.execute("INSERT INTO schema_migrations (version) VALUES (2)")
+    await conn.execute(MIGRATIONS[1])
+    await conn.execute(
+        "INSERT INTO jobs (id, kind, state, created_at) VALUES"
+        " ('j1', 'build', 'queued', '2026-12-04T09:00:00+00:00')"
+    )
+    await conn.commit()
+
+    assert await migrate(conn) == 3
+
+    async with conn.execute("SELECT id, state, owner, payload_json FROM jobs") as cur:
+        assert await cur.fetchall() == [("j1", "queued", "~unowned", None)]
+    await conn.close()
+
+
+async def test_fresh_database_stores_job_owner_and_payload(db: aiosqlite.Connection) -> None:
+    await db.execute(
+        "INSERT INTO jobs (id, kind, state, created_at, owner, payload_json) VALUES"
+        " ('j1', 'build', 'queued', '2026-12-04T09:00:00+00:00', 'alice',"
+        " '{\"timeout_seconds\": 60}')"
+    )
+    await db.commit()
+    async with db.execute("SELECT owner, payload_json FROM jobs") as cur:
+        assert await cur.fetchall() == [("alice", '{"timeout_seconds": 60}')]
+    async with db.execute("PRAGMA table_info(builds)") as cur:
+        assert "owner" not in {row[1] for row in await cur.fetchall()}
+
+
+async def test_jobs_by_owner_index_exists(db: aiosqlite.Connection) -> None:
+    async with db.execute(
+        "SELECT tbl_name FROM sqlite_master WHERE type = 'index' AND name = 'jobs_by_owner'"
+    ) as cur:
+        assert await cur.fetchall() == [("jobs",)]
