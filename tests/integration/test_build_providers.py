@@ -132,7 +132,7 @@ async def test_android_native_failure_keeps_log_and_raises(
     with pytest.raises(BuildFailed) as err:
         await AndroidNativeProvider(settings_for(tmp_path, str(fake_docker))).build(request)
     assert err.value.details["exit_code"] == 1
-    assert "gradle exploded" in (request.output_dir / "build.log").read_text()
+    assert "gradle exploded" in (request.output_dir.parent / "b1.log").read_text()
 
 
 async def test_android_native_timeout_raises_build_timeout(
@@ -169,3 +169,50 @@ def test_duplicate_framework_plugins_are_rejected(tmp_path: Path) -> None:
     prebuilt = next(e for e in entries if e.name == "prebuilt")
     with pytest.raises(ConfigInvalid):
         discover_providers(settings_for(tmp_path), [prebuilt, prebuilt])
+
+
+@pytest.mark.parametrize(
+    "plant",
+    ["log_symlink", "apk_symlink", "apk_hardlink", "toolchain_symlink", "extra_file"],
+)
+async def test_hostile_container_output_is_rejected_and_never_written_through(
+    tmp_path: Path, fake_docker: Path, monkeypatch: pytest.MonkeyPatch, plant: str
+) -> None:
+    victim = tmp_path / "victim.txt"
+    victim.write_text("precious")
+    monkeypatch.setenv("FAKE_DOCKER_PLANT", plant)
+    monkeypatch.setenv("FAKE_DOCKER_TARGET", str(victim))
+    with pytest.raises(BuildFailed):
+        await AndroidNativeProvider(settings_for(tmp_path, str(fake_docker))).build(
+            request_for(tmp_path)
+        )
+    assert victim.read_text() == "precious"
+
+
+async def test_existing_host_log_is_never_overwritten(tmp_path: Path, fake_docker: Path) -> None:
+    victim = tmp_path / "victim.txt"
+    victim.write_text("precious")
+    request = request_for(tmp_path)
+    (request.output_dir.parent / "b1.log").symlink_to(victim)
+    with pytest.raises(BuildFailed):
+        await AndroidNativeProvider(settings_for(tmp_path, str(fake_docker))).build(request)
+    assert victim.read_text() == "precious"
+
+
+async def test_prebuilt_path_through_symlinked_directory_is_refused(tmp_path: Path) -> None:
+    request = request_for(tmp_path, project_file="dist/a.apk")
+    (request.worktree / "real").mkdir()
+    (request.worktree / "real" / "a.apk").write_bytes(b"apk")
+    (request.worktree / "dist").symlink_to(request.worktree / "real")
+    with pytest.raises(BuildFailed):
+        await PrebuiltProvider(settings_for(tmp_path)).build(request)
+    assert not (request.output_dir / "app.apk").exists()
+
+
+async def test_prebuilt_failure_after_copy_removes_the_copied_apk(tmp_path: Path) -> None:
+    request = request_for(tmp_path, project_file="a.apk")
+    (request.worktree / "a.apk").write_bytes(b"apk")
+    (request.output_dir.parent / "b1.log").write_text("already here")
+    with pytest.raises(BuildFailed):
+        await PrebuiltProvider(settings_for(tmp_path)).build(request)
+    assert not (request.output_dir / "app.apk").exists()

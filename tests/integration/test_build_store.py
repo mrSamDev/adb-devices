@@ -88,3 +88,22 @@ async def test_load_manifest_round_trips(tmp_path: Path) -> None:
 async def test_load_missing_manifest_raises(tmp_path: Path) -> None:
     with pytest.raises(BuildFailed):
         await BuildStore(tmp_path / "store").load_manifest(BuildId("nope"))
+
+
+async def test_symlinked_log_is_not_copied_into_the_store(tmp_path: Path) -> None:
+    secret = tmp_path / "adbkey"
+    secret.write_text("PRIVATE KEY")
+    output = make_output(tmp_path)
+    output.log_path.unlink()
+    output.log_path.symlink_to(secret)
+    with pytest.raises(BuildFailed):
+        await BuildStore(tmp_path / "store").publish(output)
+    assert not (tmp_path / "store" / "b1").exists()
+
+
+async def test_failure_midway_leaves_no_partial_directory(tmp_path: Path) -> None:
+    output = make_output(tmp_path)
+    output.log_path.unlink()
+    with pytest.raises(BuildFailed):
+        await BuildStore(tmp_path / "store").publish(output)
+    assert not (tmp_path / "store" / "b1").exists()
