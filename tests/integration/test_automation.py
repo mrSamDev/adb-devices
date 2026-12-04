@@ -156,7 +156,7 @@ async def test_text_is_passed_through_unchanged_for_the_client_to_escape(
 
 @pytest.mark.parametrize(
     "text",
-    ["", "a\nb", "tab\there", "café", "100%s off", "x" * 201, "\x00"],
+    ["", "-rf", "a\nb", "tab\there", "café", "100%s off", "x" * 201, "\x00"],
 )
 async def test_untypeable_text_is_rejected_with_a_reason(
     ui: UiAutomation, fake_adb: FakeAdbClient, text: str

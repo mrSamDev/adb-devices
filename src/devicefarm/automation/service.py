@@ -7,6 +7,7 @@ and are treated the same way: a tap target must still be on the screen.
 
 from __future__ import annotations
 
+import asyncio
 from typing import ClassVar, Final
 
 from pydantic import BaseModel, ConfigDict
@@ -99,7 +100,8 @@ class UiAutomation:
         if element is None:
             return await self._adb.screencap(serial)
         node = await self._resolve(serial, element)
-        return crop_screenshot(await self._adb.screencap(serial), node.bounds)
+        screen = await self._adb.screencap(serial)
+        return await asyncio.to_thread(crop_screenshot, screen, node.bounds)
 
     async def _resolve(self, serial: AdbSerial, selector: Selector) -> UiNode:
         hierarchy = await self._inspector.inspect(serial)
@@ -124,6 +126,8 @@ class UiAutomation:
 def _require_typeable(serial: AdbSerial, text: str) -> None:
     if not text:
         reason = "is empty"
+    elif text.startswith("-"):
+        reason = "starts with '-', which the phone's input tool may read as an option"
     elif len(text) > MAX_TEXT_CHARS:
         reason = f"is longer than {MAX_TEXT_CHARS} characters"
     elif any(ord(char) not in _PRINTABLE_ASCII for char in text):

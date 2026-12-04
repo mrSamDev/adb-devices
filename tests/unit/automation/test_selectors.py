@@ -89,3 +89,9 @@ def test_empty_selector_is_rejected() -> None:
 def test_empty_string_field_is_rejected() -> None:
     with pytest.raises(ValidationError):
         Selector(text="")
+
+
+@pytest.mark.parametrize("field", ["test_id", "text", "desc"])
+def test_overlong_selector_strings_are_rejected(field: str) -> None:
+    with pytest.raises(ValidationError):
+        Selector.model_validate({field: "x" * 301})

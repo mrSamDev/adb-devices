@@ -88,9 +88,8 @@ def test_malformed_dump_is_rejected(xml: str) -> None:
         parse_ui_xml(xml, NOW)
 
 
-@pytest.mark.parametrize("declaration", ["<!DOCTYPE hierarchy>", '<!ENTITY a "b">'])
-def test_dtd_and_entities_are_rejected(declaration: str) -> None:
-    xml = f'{declaration}<hierarchy><node class="a" bounds="[0,0][1,1]"/></hierarchy>'
+def test_a_plain_doctype_is_rejected() -> None:
+    xml = '<!DOCTYPE hierarchy><hierarchy><node class="a" bounds="[0,0][1,1]"/></hierarchy>'
     with pytest.raises(UiParseError, match="DTD"):
         parse_ui_xml(xml, NOW)
 
@@ -112,3 +111,20 @@ def test_too_many_nodes_is_rejected() -> None:
 def test_oversized_dump_is_rejected_before_parsing() -> None:
     with pytest.raises(UiParseError, match="characters"):
         parse_ui_xml("<" + "a" * 5_000_000, NOW)
+
+
+@pytest.mark.parametrize("digits", [5000, 7])
+def test_bounds_with_huge_numbers_are_a_typed_error(digits: int) -> None:
+    huge = "9" * digits
+    xml = f'<hierarchy><node class="a" bounds="[0,0][{huge},1]"/></hierarchy>'
+    with pytest.raises(UiParseError, match="bounds"):
+        parse_ui_xml(xml, NOW)
+
+
+def test_entity_expansion_is_refused() -> None:
+    xml = (
+        '<!DOCTYPE hierarchy [<!ENTITY a "aaaa"><!ENTITY b "&a;&a;&a;&a;">]>'
+        '<hierarchy><node class="&b;" bounds="[0,0][1,1]"/></hierarchy>'
+    )
+    with pytest.raises(UiParseError, match="DTD"):
+        parse_ui_xml(xml, NOW)

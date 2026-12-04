@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import struct
+import zlib
 from io import BytesIO
 
 import pytest
@@ -68,3 +70,13 @@ def test_oversized_image_is_refused() -> None:
     Image.new("RGB", (MAX_SIDE_PX + 1, 1)).save(buffer, format="PNG")
     with pytest.raises(ImageTooLargeError):
         crop_screenshot(buffer.getvalue(), Bounds(left=0, top=0, right=1, bottom=1))
+
+
+def test_decompression_bomb_header_is_a_typed_error() -> None:
+    def chunk(tag: bytes, body: bytes) -> bytes:
+        return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body))
+
+    header = struct.pack(">IIBBBBB", 100_000, 100_000, 8, 2, 0, 0, 0)
+    bomb = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IEND", b"")
+    with pytest.raises((ImageUndecodableError, ImageTooLargeError)):
+        crop_screenshot(bomb, Bounds(left=0, top=0, right=1, bottom=1))

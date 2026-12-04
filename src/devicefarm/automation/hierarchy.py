@@ -7,20 +7,36 @@ DTDs and entities are refused, and every text attribute is sanitized and capped.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from datetime import datetime
-from typing import ClassVar, Final
-from xml.etree import ElementTree
+from typing import ClassVar, Final, Protocol
+
+from defusedxml import DefusedXmlException
+from defusedxml.ElementTree import ParseError, fromstring
 
 from devicefarm.adb.parsers import sanitize_text
 from devicefarm.contracts.errors import DeviceFarmError
 from devicefarm.contracts.models import Bounds, UiHierarchy, UiNode
 
-MAX_XML_CHARS: Final = 4_000_000
+# Bounds memory before the node count can: real dumps are a few hundred KB, and the
+# parsed tree is held in full, so 2 M characters is the ceiling rather than 4 M.
+MAX_XML_CHARS: Final = 2_000_000
 MAX_NODES: Final = 20_000
 MAX_DEPTH: Final = 128
 MAX_TEXT_CHARS: Final = 300
-_BOUNDS: Final = re.compile(r"^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]$")
-_DTD_MARKERS: Final = ("<!DOCTYPE", "<!ENTITY")
+_BOUNDS: Final = re.compile(r"^\[(-?\d{1,6}),(-?\d{1,6})\]\[(-?\d{1,6}),(-?\d{1,6})\]$")
+
+
+class _XmlElement(Protocol):
+    # What the parser's elements offer, declared here because importing the stdlib
+    # `Element` type just for annotations trips bandit's xml import check.
+    tag: str
+
+    def get(self, key: str) -> str | None: ...
+
+    def __iter__(self) -> Iterator[_XmlElement]: ...
+
+    def __len__(self) -> int: ...
 
 
 class UiParseError(DeviceFarmError):
@@ -41,11 +57,13 @@ def parse_ui_xml(xml: str, captured_at: datetime) -> UiHierarchy:
     """
     if len(xml) > MAX_XML_CHARS:
         raise UiParseError(f"UI dump has {len(xml)} characters, over the limit of {MAX_XML_CHARS}")
-    if any(marker in xml for marker in _DTD_MARKERS):
-        raise UiParseError("UI dump contains a DTD or entity declaration, which is refused")
     try:
-        hierarchy = ElementTree.fromstring(xml)  # noqa: S314  # DTDs and entities refused above
-    except ElementTree.ParseError as err:
+        hierarchy = fromstring(xml, forbid_dtd=True)
+    except DefusedXmlException as err:
+        raise UiParseError(
+            "UI dump contains a DTD or entity declaration, which is refused"
+        ) from err
+    except ParseError as err:
         raise UiParseError(f"UI dump is not well-formed XML: {err}") from err
     if hierarchy.tag != "hierarchy" or len(hierarchy) != 1:
         raise UiParseError(
@@ -65,7 +83,7 @@ class _NodeBudget:
             raise UiParseError(f"UI dump has more than {MAX_NODES} nodes")
 
 
-def _convert(element: ElementTree.Element, depth: int, budget: _NodeBudget) -> UiNode:
+def _convert(element: _XmlElement, depth: int, budget: _NodeBudget) -> UiNode:
     if depth > MAX_DEPTH:
         raise UiParseError(f"UI dump is nested deeper than {MAX_DEPTH} levels")
     budget.take()
@@ -77,15 +95,15 @@ def _convert(element: ElementTree.Element, depth: int, budget: _NodeBudget) -> U
         resource_id=_text(element, "resource-id"),
         text=_text(element, "text"),
         content_desc=_text(element, "content-desc"),
-        bounds=_bounds(element.get("bounds", "")),
+        bounds=_bounds(element.get("bounds") or ""),
         clickable=element.get("clickable") == "true",
         enabled=element.get("enabled") != "false",
         children=tuple(_convert(child, depth + 1, budget) for child in element),
     )
 
 
-def _text(element: ElementTree.Element, attribute: str) -> str | None:
-    return sanitize_text(element.get(attribute, ""), MAX_TEXT_CHARS) or None
+def _text(element: _XmlElement, attribute: str) -> str | None:
+    return sanitize_text(element.get(attribute) or "", MAX_TEXT_CHARS) or None
 
 
 def _bounds(raw: str) -> Bounds:

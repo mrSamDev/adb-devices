@@ -6,6 +6,7 @@ from typing import ClassVar, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from devicefarm.automation.hierarchy import MAX_TEXT_CHARS
 from devicefarm.contracts.errors import DeviceFarmError
 from devicefarm.contracts.models import Bounds, UiNode
 from devicefarm.contracts.protocols import AppAdapter
@@ -34,9 +35,9 @@ class Selector(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    test_id: str | None = Field(default=None, min_length=1)
-    text: str | None = Field(default=None, min_length=1)
-    desc: str | None = Field(default=None, min_length=1)
+    test_id: str | None = Field(default=None, min_length=1, max_length=MAX_TEXT_CHARS)
+    text: str | None = Field(default=None, min_length=1, max_length=MAX_TEXT_CHARS)
+    desc: str | None = Field(default=None, min_length=1, max_length=MAX_TEXT_CHARS)
     bounds: Bounds | None = None
 
     @model_validator(mode="after")
