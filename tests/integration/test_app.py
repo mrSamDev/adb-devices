@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import sqlite3
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -11,7 +13,7 @@ import pytest
 from fastapi import FastAPI
 from pydantic import SecretStr, ValidationError
 
-from devicefarm.app import ServerConfig, create_app
+from devicefarm.app import ServerConfig, _require_private_database_files, create_app
 from devicefarm.build.store import BuildStore
 from devicefarm.contracts.errors import ConfigInvalid
 from devicefarm.contracts.ids import BuildId, JobId
@@ -431,3 +433,65 @@ async def test_existing_database_file_open_to_others_is_refused(
     app, _ = build_app(cfg, clock, fake_adb)
     with pytest.raises(ConfigInvalid, match="chmod 600"):
         await start_and_stop(app)
+
+
+async def test_artifact_store_has_its_own_connection(
+    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient, opened: list[aiosqlite.Connection]
+) -> None:
+    app, _ = build_app(config(tmp_path), clock, fake_adb)
+    async with serving(app):
+        services = app.state.services
+        store_conn = services.artifacts._conn  # noqa: SLF001  # identity is the property under test
+        others = [opened[i] for i in range(4)]
+        assert store_conn is opened[4]
+        assert all(store_conn is not other for other in others)
+        assert services.sessions_conn is not store_conn
+
+
+async def test_data_dir_owned_by_another_user_is_refused(
+    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = config(tmp_path)
+    cfg.data_dir.mkdir(mode=0o700)
+    monkeypatch.setattr(os, "geteuid", lambda: os.stat(cfg.data_dir).st_uid + 1)
+    app, _ = build_app(cfg, clock, fake_adb)
+    with pytest.raises(ConfigInvalid, match="must be owned by uid"):
+        await start_and_stop(app)
+    assert not (cfg.data_dir / "devicefarm.db").exists()
+
+
+async def test_corrupt_database_fails_startup_and_leaves_no_thread(
+    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
+) -> None:
+    cfg = config(tmp_path)
+    cfg.data_dir.mkdir(mode=0o700)
+    garbage = cfg.data_dir / "devicefarm.db"
+    garbage.write_bytes(b"this is not a sqlite database" * 100)
+    garbage.chmod(0o600)
+    before = set(threading.enumerate())
+    app, _ = build_app(cfg, clock, fake_adb)
+    with pytest.raises(sqlite3.DatabaseError):
+        await start_and_stop(app)
+    leaked = [t for t in set(threading.enumerate()) - before if t.is_alive() and not t.daemon]
+    for thread in leaked:
+        thread.join(timeout=5)
+    assert not [t for t in leaked if t.is_alive()]
+
+
+async def test_fifo_in_place_of_the_database_is_refused_without_blocking(
+    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
+) -> None:
+    cfg = config(tmp_path)
+    cfg.data_dir.mkdir(mode=0o700)
+    os.mkfifo(cfg.data_dir / "devicefarm.db", 0o600)
+    app, _ = build_app(cfg, clock, fake_adb)
+    with pytest.raises(ConfigInvalid, match="regular file"):
+        await start_and_stop(app)
+
+
+def test_database_file_owned_by_another_user_is_refused(tmp_path: Path) -> None:
+    database = tmp_path / "devicefarm.db"
+    database.write_bytes(b"")
+    database.chmod(0o600)
+    with pytest.raises(ConfigInvalid, match="owned by uid"):
+        _require_private_database_files(database, os.geteuid() + 1)
