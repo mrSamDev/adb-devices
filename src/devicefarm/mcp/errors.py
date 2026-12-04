@@ -32,6 +32,12 @@ class ResetNotAllowedError(DeviceFarmError):
     code: ClassVar[str] = "reset_not_allowed"
 
 
+class WaitTimedOutError(DeviceFarmError):
+    """The awaited element did not appear within the attempt limit."""
+
+    code: ClassVar[str] = "wait_timed_out"
+
+
 class HierarchyTooLargeError(DeviceFarmError):
     """The compact hierarchy is over the size cap; the caller can ask for fewer nodes."""
 

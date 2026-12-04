@@ -170,6 +170,7 @@ async def mcp_farm(farm_root: Path, clock: FakeClock) -> AsyncIterator[McpFarm]:
         ),
     )
     adapter = FakeAppAdapter(SAMPLE_PACKAGE, "dfsample://{route}")
+    inspector = UiAutomatorInspector(fake_adb, clock)
     artifacts = FakeArtifactStore(clock)
     services = McpServices(
         leases=LeaseService(
@@ -186,9 +187,10 @@ async def mcp_farm(farm_root: Path, clock: FakeClock) -> AsyncIterator[McpFarm]:
         audit=AuditLog(audit_conn, clock),
         sessions_conn=read_conn,
         adb=fake_adb,
-        automation=UiAutomation(fake_adb, UiAutomatorInspector(fake_adb, clock), adapter),
+        automation=UiAutomation(fake_adb, inspector, adapter),
         display=display,
         adapter=adapter,
+        inspector=inspector,
         clock=clock,
         reset_modes=frozenset({ResetMode.CLEAR_DATA}),
     )

@@ -16,7 +16,13 @@ if TYPE_CHECKING:
     from devicefarm.api.audit import AuditLog
     from devicefarm.automation.display import DisplayGuard
     from devicefarm.automation.service import UiAutomation
-    from devicefarm.contracts.protocols import AdbClient, AppAdapter, ArtifactStore, Clock
+    from devicefarm.contracts.protocols import (
+        AdbClient,
+        AppAdapter,
+        ArtifactStore,
+        Clock,
+        Inspector,
+    )
     from devicefarm.discovery.registry import DeviceRegistry
     from devicefarm.jobs.runner import JobRunner
     from devicefarm.jobs.store import JobStore
@@ -61,6 +67,7 @@ class McpServices:
     automation: UiAutomation
     display: DisplayGuard
     adapter: AppAdapter
+    inspector: Inspector
     clock: Clock
     reset_modes: frozenset[ResetMode]
     installed: dict[SessionId, InstalledApp] = field(default_factory=dict)
