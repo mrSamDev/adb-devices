@@ -1,4 +1,4 @@
 12-04 10:15:03.100  4120  4120 I monodroid: Synthetic startup
-12-04 10:15:03.200  4120  4120 E mono-rt: Unhandled Exception:
+12-04 10:15:03.200  4120  4120 E mono-rt : [ERROR] FATAL UNHANDLED EXCEPTION: System.NullReferenceException
 12-04 10:15:03.200  4120  4120 E mono-rt: System.NullReferenceException: Object reference not set to an instance of an object
 12-04 10:15:03.300  4120  4120 F DOTNET  : Unhandled managed exception: synthetic

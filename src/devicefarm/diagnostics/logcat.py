@@ -13,7 +13,10 @@ from devicefarm.contracts.protocols import AdbClient
 from devicefarm.diagnostics.redaction import redact_lines
 
 # threadtime format: "MM-DD HH:MM:SS.mmm PID TID L TAG: message"
-_TAG: Final = re.compile(r"^\d\d-\d\d \d\d:\d\d:\d\d\.\d+\s+\d+\s+\d+\s+[VDIWEFA]\s+(.+?)\s*:")
+THREADTIME: Final = re.compile(
+    r"^\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}[ \t]+\d+[ \t]+\d+[ \t]+(?P<level>[VDIWEFA])[ \t]+"
+    r"(?P<tag>[^:\n]{1,64}?)[ \t]*:[ \t]?(?P<message>.*)$"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,8 +50,8 @@ def window_logcat(text: str, tags: set[str] | None, max_bytes: int) -> LogcatWin
 
 
 def _tag_of(line: str) -> str | None:
-    match = _TAG.match(line)
-    return match.group(1) if match else None
+    match = THREADTIME.match(line)
+    return match.group("tag") if match else None
 
 
 async def capture_logcat(

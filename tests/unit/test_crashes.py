@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from devicefarm.contracts.states import Framework
-from devicefarm.diagnostics.crashes import CrashKind, detect_crashes
+from devicefarm.diagnostics.crashes import MAX_EVENT_LINE_CHARS, CrashKind, detect_crashes
 
 pytestmark = pytest.mark.unit
 
@@ -65,3 +65,29 @@ def test_event_line_is_redacted() -> None:
     text = "12-04 10:15:03.871  4120  4120 E AndroidRuntime: FATAL EXCEPTION: a@b.example"
     (event,) = detect_crashes(text, Framework.ANDROID_NATIVE)
     assert "a@b.example" not in event.line
+
+
+def test_marker_text_inside_a_debug_message_is_not_a_crash() -> None:
+    line = "12-04 10:15:03.000  4120  4120 D MyTag: E AndroidRuntime: FATAL EXCEPTION: main"
+    assert detect_crashes(line, Framework.ANDROID_NATIVE) == []
+
+
+def test_marker_with_the_wrong_level_is_not_a_crash() -> None:
+    line = "12-04 10:15:03.000  4120  4120 I AndroidRuntime: FATAL EXCEPTION: main"
+    assert detect_crashes(line, Framework.ANDROID_NATIVE) == []
+
+
+def test_dotnet_fatal_marker_is_case_insensitive_with_real_mono_format() -> None:
+    line = "12-04 10:15:03.200  4120  4120 E mono-rt : [ERROR] fatal unhandled exception: X"
+    assert len(detect_crashes(line, Framework.MAUI)) == 1
+
+
+def test_non_fatal_react_native_console_error_is_not_a_crash() -> None:
+    line = "12-04 10:15:02.900  4120  4188 E ReactNativeJS: Error: not fatal"
+    assert detect_crashes(line, Framework.REACT_NATIVE) == []
+
+
+def test_event_line_length_is_capped() -> None:
+    line = "12-04 10:15:03.871  4120  4120 E AndroidRuntime: FATAL EXCEPTION: " + "x" * 10_000
+    (event,) = detect_crashes(line, Framework.ANDROID_NATIVE)
+    assert len(event.line) <= MAX_EVENT_LINE_CHARS
