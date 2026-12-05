@@ -156,8 +156,14 @@ def read_path_file(file: Path, paths_dir: Path) -> SavedPath:
         )
     try:
         return SavedPath.model_validate(yaml.safe_load(content.decode("utf-8")))
-    except (UnicodeDecodeError, yaml.YAMLError, ValidationError) as err:
-        raise ValueError(f"{file.name} is not a saved path: {err}") from err
+    except ValidationError as err:
+        # The field and reason, never the input: a saved path can hold typed credentials and
+        # this message reaches the tool caller and the log.
+        first = err.errors(include_input=False)[0]
+        field = ".".join(str(part) for part in first["loc"]) or "document"
+        raise ValueError(f"{file.name} is not a saved path: {field}: {first['msg']}") from err
+    except (UnicodeDecodeError, yaml.YAMLError) as err:
+        raise ValueError(f"{file.name} is not a saved path: {type(err).__name__}") from err
 
 
 def write_path_file(file: Path, paths_dir: Path, path: SavedPath) -> None:
