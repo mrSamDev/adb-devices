@@ -117,8 +117,8 @@ def test_a_yaml_file_round_trips_through_the_same_document(tmp_path: Path) -> No
         steps=(WaitStep(kind="wait", target=Selector(text="Welcome back"), max_attempts=3),),
     )
     file = tmp_path / "login.yaml"
-    write_path_file(file, path)
-    assert read_path_file(file) == path
+    write_path_file(file, tmp_path, path)
+    assert read_path_file(file, tmp_path) == path
 
 
 def test_a_hand_written_yaml_file_is_read_the_same_way(tmp_path: Path) -> None:
@@ -128,18 +128,45 @@ def test_a_hand_written_yaml_file_is_read_the_same_way(tmp_path: Path) -> None:
         "steps:\n  - kind: route\n    route: login\n  - kind: tap\n"
         "    target:\n      test_id: login_button\n"
     )
-    assert read_path_file(file).steps[1].kind == "tap"
+    assert read_path_file(file, tmp_path).steps[1].kind == "tap"
 
 
 def test_a_file_over_the_size_bound_is_refused_before_parsing(tmp_path: Path) -> None:
     file = tmp_path / "big.yaml"
     file.write_text("a: " + "b" * MAX_PATH_YAML_BYTES)
-    with pytest.raises(ValueError, match="bytes"):
-        read_path_file(file)
+    with pytest.raises(ValueError, match="byte limit"):
+        read_path_file(file, tmp_path)
 
 
 def test_a_file_that_is_not_a_saved_path_is_refused(tmp_path: Path) -> None:
     file = tmp_path / "bad.yaml"
     file.write_text("steps: []\n")
     with pytest.raises(ValueError, match="not a saved path"):
-        read_path_file(file)
+        read_path_file(file, tmp_path)
+
+
+def test_a_symlink_out_of_the_paths_dir_is_refused(tmp_path: Path) -> None:
+    """A symlink in `paths_dir` must not become a read of a file outside the repo."""
+    paths_dir = tmp_path / "paths"
+    paths_dir.mkdir()
+    outside = tmp_path / "outside.yaml"
+    outside.write_text("version: 1\nname: x\npackage_id: org.example.x\nsteps: []\n")
+    (paths_dir / "escape.yaml").symlink_to(outside)
+    with pytest.raises(ValueError, match="directly inside"):
+        read_path_file(paths_dir / "escape.yaml", paths_dir)
+
+
+def test_a_name_with_a_separator_is_refused(tmp_path: Path) -> None:
+    paths_dir = tmp_path / "paths"
+    paths_dir.mkdir()
+    (tmp_path / "outside.yaml").write_text("steps: []\n")
+    with pytest.raises(ValueError, match="directly inside"):
+        read_path_file(paths_dir / ".." / "outside.yaml", paths_dir)
+
+
+def test_writing_outside_the_paths_dir_is_refused(tmp_path: Path) -> None:
+    paths_dir = tmp_path / "paths"
+    paths_dir.mkdir()
+    path = SavedPath(name="login", package_id=PACKAGE, steps=(BackStep(kind="back"),))
+    with pytest.raises(ValueError, match="directly inside"):
+        write_path_file(tmp_path / "outside.yaml", paths_dir, path)

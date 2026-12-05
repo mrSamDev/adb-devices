@@ -22,6 +22,7 @@ from devicefarm.navigation.paths import (
     SavedStep,
     SwipeStep,
     TapStep,
+    WaitStep,
 )
 from devicefarm.navigation.replay import (
     NavigationSession,
@@ -129,11 +130,11 @@ class ScenarioRun:
                 return await self._assert_visible(index, step)
             case AssertTextStep():
                 return await self._assert_text(index, step)
-            case RouteStep() | TapStep() | EnterTextStep() | SwipeStep() | BackStep():
+            case RouteStep() | TapStep() | EnterTextStep() | SwipeStep() | BackStep() | WaitStep():
                 await self._run_saved_step(index, step)
                 return 1
             case _:
-                # Unreachable through `Scenario`, which refuses an unknown kind.
+                # A step kind added to `ScenarioStep` without an arm here lands below.
                 raise _StepFailedError(
                     index,
                     step.kind,
@@ -219,13 +220,11 @@ class _StepFailedError(Exception):  # control flow, never raised to a caller
         index: int,
         kind: str,
         error: ScenarioFailedError,
-        cause: DeviceFarmError | None = None,
     ) -> None:
         super().__init__(error.message)
         self.index = index
         self.kind = kind
         self.error = error
-        self.cause = cause
 
 
 def run_scenario(scenario: Scenario, session: NavigationSession) -> ScenarioRun:

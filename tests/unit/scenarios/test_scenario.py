@@ -11,7 +11,7 @@ from devicefarm.automation.selectors import Selector
 from devicefarm.automation.service import UiAutomation
 from devicefarm.contracts.errors import DeviceFarmError
 from devicefarm.contracts.ids import AdbSerial
-from devicefarm.navigation.paths import BackStep, TapStep
+from devicefarm.navigation.paths import BackStep, TapStep, WaitStep
 from devicefarm.navigation.replay import NavigationSession
 from devicefarm.scenarios.scenario import (
     MAX_SCENARIO_STEPS,
@@ -188,3 +188,32 @@ async def test_assert_text_fails_when_the_selector_matches_several_nodes(
     with pytest.raises(ScenarioFailedError) as err:
         await run_scenario(scenario(*steps), session)()
     assert err.value.code == "ambiguous_selector"
+
+
+async def test_a_wait_step_inside_a_scenario_succeeds(session: NavigationSession) -> None:
+    """`wait` is part of the saved-step vocabulary, so a scenario must run it."""
+    steps = (
+        WaitStep(kind="wait", target=Selector(test_id="login_button"), max_attempts=3),
+        AssertVisibleStep(kind="assert_visible", target=Selector(test_id="login_button")),
+    )
+    run = run_scenario(scenario(*steps), session)
+    trace = await run()
+    assert [entry.kind for entry in trace.steps] == ["wait", "assert_visible"]
+    assert all(entry.succeeded for entry in trace.steps)
+
+
+async def test_a_wait_that_times_out_fails_the_scenario_and_is_in_the_trace(
+    session: NavigationSession,
+) -> None:
+    """The failed step is numbered and recorded before the error propagates."""
+    steps = (
+        AssertVisibleStep(kind="assert_visible", target=Selector(test_id="login_button")),
+        WaitStep(kind="wait", target=Selector(text="Absent label"), max_attempts=2),
+    )
+    run = run_scenario(scenario(*steps), session)
+    with pytest.raises(ScenarioFailedError) as err:
+        await run()
+    assert err.value.code == "wait_timed_out"
+    assert err.value.details["step_index"] == 1
+    assert [entry.kind for entry in run.trace.steps] == ["assert_visible", "wait"]
+    assert [entry.succeeded for entry in run.trace.steps] == [True, False]

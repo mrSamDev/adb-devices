@@ -116,27 +116,54 @@ class SavedPathStore:
             )
 
 
-def read_path_file(file: Path) -> SavedPath:
+def _inside_paths_dir(file: Path, paths_dir: Path) -> Path:
+    """Resolve `file` and refuse it unless it stays inside `paths_dir`.
+
+    `paths_dir` comes from `devicefarm.yaml` and `file` names come from a caller, so both
+    are checked against the real tree: a symlink pointing out of the directory is refused
+    rather than followed, and the resolved path must still be a direct child.
+
+    Raises:
+        ValueError: `file` escapes `paths_dir` or is not a direct child of it.
+    """
+    root = paths_dir.resolve()
+    resolved = file.resolve()
+    if resolved.parent != root:
+        raise ValueError(
+            f"{file.name} must be a file directly inside the saved-paths directory; "
+            "a name with a separator or a symlink out of it is refused"
+        )
+    return resolved
+
+
+def read_path_file(file: Path, paths_dir: Path) -> SavedPath:
     """Parse one saved-path YAML file.
 
     Raises:
-        ValueError: The file is over `MAX_PATH_YAML_BYTES` or is not a saved path.
+        ValueError: The file escapes `paths_dir`, is over `MAX_PATH_YAML_BYTES`, or is not a
+            saved path.
     """
-    size = file.stat().st_size
-    if size > MAX_PATH_YAML_BYTES:
+    resolved = _inside_paths_dir(file, paths_dir)
+    # One open, not stat-then-read: a symlink swapped in between would otherwise be read.
+    try:
+        with resolved.open("rb") as handle:
+            content = handle.read(MAX_PATH_YAML_BYTES + 1)
+    except OSError as err:
+        raise ValueError(f"cannot read {file.name}: {err.strerror}") from err
+    if len(content) > MAX_PATH_YAML_BYTES:
         raise ValueError(
-            f"{file.name} is {size} bytes, over the {MAX_PATH_YAML_BYTES}-byte limit for a "
-            "saved path"
+            f"{file.name} is over the {MAX_PATH_YAML_BYTES}-byte limit for a saved path"
         )
     try:
-        return SavedPath.model_validate(yaml.safe_load(file.read_text(encoding="utf-8")))
-    except (yaml.YAMLError, ValidationError) as err:
+        return SavedPath.model_validate(yaml.safe_load(content.decode("utf-8")))
+    except (UnicodeDecodeError, yaml.YAMLError, ValidationError) as err:
         raise ValueError(f"{file.name} is not a saved path: {err}") from err
 
 
-def write_path_file(file: Path, path: SavedPath) -> None:
-    """Write `path` as YAML; the caller has already checked `file` is inside the paths dir."""
-    file.write_text(
+def write_path_file(file: Path, paths_dir: Path, path: SavedPath) -> None:
+    """Write `path` as YAML, refusing a destination outside `paths_dir`."""
+    resolved = _inside_paths_dir(file, paths_dir)
+    resolved.write_text(
         yaml.safe_dump(path.model_dump(mode="json"), sort_keys=False, allow_unicode=False),
         encoding="utf-8",
     )

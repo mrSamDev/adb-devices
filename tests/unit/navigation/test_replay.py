@@ -25,7 +25,6 @@ from devicefarm.navigation.replay import (
     NavigationSession,
     RouteOpenError,
     StepFailedError,
-    WaitTimedOutError,
     open_route,
 )
 from devicefarm.testing.fakes import FakeAdbClient, FakeAppAdapter, FakeClock
@@ -35,7 +34,7 @@ SERIAL: AdbSerial = SERIALS["pixel_7"]
 TEMPLATE = "dfsample://{route}"
 # `sample_app_login.xml` holds the sign-in screen; these two selectors match unique nodes in it.
 AUTOMATION_FIXTURES = Path(__file__).parents[2] / "fixtures" / "automation"
-RECORDED_LOGIN_SCREEN = AUTOMATION_FIXTURES / "sample_app_login.xml"
+SYNTHETIC_LOGIN_SCREEN = AUTOMATION_FIXTURES / "sample_app_login.xml"
 LOGIN_BUTTON = Selector(test_id="login_button")
 TITLE = Selector(text="Welcome back")
 
@@ -48,8 +47,8 @@ def adb(fake_adb: FakeAdbClient) -> FakeAdbClient:
 
 @pytest.fixture
 def navigation(adb: FakeAdbClient, clock: FakeClock) -> NavigationSession:
-    """A session whose inspector reads the recorded sign-in screen."""
-    adb.phones[SERIAL].ui_dump = RECORDED_LOGIN_SCREEN.read_text()
+    """A session whose inspector reads the hand-written login screen (see WP-05 report)."""
+    adb.phones[SERIAL].ui_dump = SYNTHETIC_LOGIN_SCREEN.read_text()
     inspector = UiAutomatorInspector(adb, clock)
     adapter = FakeAppAdapter(SAMPLE_PACKAGE, TEMPLATE)
     return NavigationSession(
@@ -138,10 +137,23 @@ async def test_wait_step_raises_when_the_target_never_appears(
     navigation: NavigationSession,
 ) -> None:
     missing = WaitStep(kind="wait", target=Selector(text="Absent label"), max_attempts=2)
-    with pytest.raises(WaitTimedOutError) as err:
+    with pytest.raises(StepFailedError) as err:
         await navigation.run((missing,))
-    assert err.value.details["attempts"] == 2
+    assert err.value.code == "wait_timed_out"
     assert err.value.details["step_index"] == 0
+
+
+async def test_a_failed_wait_is_recorded_in_the_trace(
+    navigation: NavigationSession,
+) -> None:
+    """A run that dies in a wait is the case whose trace matters most."""
+    missing = WaitStep(kind="wait", target=Selector(text="Absent label"), max_attempts=1)
+    run = navigation.start((missing,))
+    with pytest.raises(StepFailedError):
+        await run()
+    trace = run.trace
+    assert [entry.kind for entry in trace.steps] == ["wait"]
+    assert [entry.succeeded for entry in trace.steps] == [False]
 
 
 async def test_a_failing_step_names_its_index_and_stops_the_run(
@@ -217,8 +229,9 @@ async def test_the_wait_polls_without_sleeping_and_stays_bounded(
         clock,
     )
     started = clock.now()
-    with pytest.raises(WaitTimedOutError):
+    with pytest.raises(StepFailedError) as err:
         await session.run((WaitStep(kind="wait", target=Selector(text="Absent"), max_attempts=3),))
+    assert err.value.code == "wait_timed_out"
     assert clock.now() == started
     assert next(reads) == 0
 
