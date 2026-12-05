@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -44,7 +45,10 @@ class FarmMcpServer(MCPServer[None]):
 
 
 def create_mcp_server(
-    services: McpServices, caller: str, configured_callers: frozenset[str]
+    services: McpServices,
+    caller: str,
+    configured_callers: frozenset[str],
+    extra_registrar: Callable[[FarmMcpServer], None] | None = None,
 ) -> FarmMcpServer:
     """Build a server whose tools act only for `caller`.
 
@@ -54,6 +58,9 @@ def create_mcp_server(
             owner it may act for.
         configured_callers: The caller names of the validated token configuration, the same
             set `BearerAuthenticator` and `RunnerSettings.known_callers` use.
+        extra_registrar: Adds the tools of a module that does not own `mcp/`. One plain
+            callable, not a registry, because only a work package with its own backend
+            needs it and `mcp/` keeps the decision of when its tools are added.
 
     Raises:
         ConfigInvalid: `caller` is not a valid name or not a configured caller. The message
@@ -70,6 +77,8 @@ def create_mcp_server(
     register_app_tools(server, services, gate, caller)
     register_ui_tools(server, services, gate)
     register_evidence_tools(server, services, gate, caller)
+    if extra_registrar is not None:
+        extra_registrar(server)
     return server
 
 

@@ -52,21 +52,14 @@ class WaitTimedOutError(DeviceFarmError):
 class StepFailedError(DeviceFarmError):
     """A step failed; `code` is the failing step's own error code.
 
-    Copies the step's code so a tool result names why the step failed rather than a generic
-    replay error. `cause` keeps the original error, which the message already carries.
+    Copies the step's code so a result names why the step failed rather than a generic replay
+    error. The original error stays as `__cause__`, so a handler can reach the
+    `SelectorNotFound` or `AdbCommandFailed` behind it.
     """
 
-    def __init__(
-        self,
-        message: str,
-        details: dict[str, ErrorDetail],
-        *,
-        code: str,
-        cause: DeviceFarmError | None = None,
-    ) -> None:
+    def __init__(self, message: str, details: dict[str, ErrorDetail], *, code: str) -> None:
         super().__init__(message, details)
         self.code = code  # type: ignore[misc]  # per-instance override of the class default
-        self.cause = cause
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,6 +171,21 @@ class NavigationSession:
         """Begin a replay; the trace is readable as it goes, so a failure keeps it."""
         return _StepRun(self, steps)
 
+    async def run_indexed(self, indexed: tuple[int, SavedStep]) -> int:
+        """Run the step as step number `indexed[0]` of a wider run and record it there.
+
+        A scenario has its own step numbering and trace, so it runs saved steps through here
+        instead of repeating the dispatch. The tuple keeps the index and step adjacent rather
+        than relying on argument order for the same pair.
+
+        Returns:
+            How many screen reads the step needed, 1 for a single action.
+
+        Raises:
+            StepFailedError: The step failed; `details["step_index"]` is `indexed[0]`.
+        """
+        return await _StepRun(self, (indexed[1],)).run_numbered(indexed[0])
+
     async def wait_for(self, target: Selector, max_attempts: int, index: int) -> int:
         """Read the screen until `target` matches; return the attempt that matched.
 
@@ -216,6 +224,13 @@ class _StepRun:
             attempts = await self._run_step(index, step)
             self._state.entries.append(StepTraceEntry(index, step.kind, True, attempts))
         return self.trace
+
+    async def run_numbered(self, index: int) -> int:
+        """Run the single step as `index`, keeping failure details under that number."""
+        step = self._state.steps[0]
+        attempts = await self._run_step(index, step)
+        self._state.entries.append(StepTraceEntry(index, step.kind, True, attempts))
+        return attempts
 
     async def _run_step(self, index: int, step: SavedStep) -> int:
         """Run one step; return how many screen reads it took (1 for a single action)."""
@@ -256,6 +271,5 @@ class _StepRun:
                 f"step {index} ({step.kind}) failed: {err.message}",
                 {"step_index": index, "kind": step.kind},
                 code=err.code,
-                cause=err,
             ) from err
         return 1
