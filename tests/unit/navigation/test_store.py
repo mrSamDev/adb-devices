@@ -180,7 +180,7 @@ def test_a_refused_document_does_not_echo_its_values(tmp_path: Path) -> None:
         '  - kind: wait\n    target:\n      text: "my-password-123"\n'
         "    max_attempts: 99999\n"
     )
-    with pytest.raises(ValueError) as err:
+    with pytest.raises(ValueError, match="not a saved path") as err:
         read_path_file(file, tmp_path)
     assert "my-password-123" not in str(err.value)
     assert "steps.0" in str(err.value)
