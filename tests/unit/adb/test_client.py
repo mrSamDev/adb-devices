@@ -8,7 +8,7 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from devicefarm.adb.client import SubprocessAdbClient
-from devicefarm.adb.runner import AdbCommand
+from devicefarm.adb.runner import DEFAULT_MAX_STDOUT_BYTES, AdbCommand
 from devicefarm.contracts.errors import AdbCommandFailed, AdbParseError
 from devicefarm.contracts.ids import AdbSerial
 from devicefarm.contracts.models import AdbAddress, DisplaySize
@@ -374,3 +374,22 @@ async def test_connect_failure_text_is_sanitized_in_the_error() -> None:
     assert "\x1b" not in err.value.message
     assert "\n" not in err.value.message
     assert len(err.value.message) < 400
+
+
+async def test_logcat_asks_for_a_bound_above_the_default() -> None:
+    """A busy phone's log buffer legitimately exceeds the size limit other commands have.
+
+    Seen on hardware: the same logcat call succeeded or failed depending on how full the
+    buffer was, which made evidence collection non-deterministic.
+    """
+    sdk, runner = client("line\n")
+    await sdk.logcat(SERIAL, None)
+    assert runner.commands[0].max_stdout_bytes is not None
+    assert runner.commands[0].max_stdout_bytes > DEFAULT_MAX_STDOUT_BYTES
+
+
+async def test_other_commands_keep_the_default_bound() -> None:
+    """Only logcat may exceed the default; a truncated `devices -l` would corrupt parsing."""
+    sdk, runner = client("List of devices attached\n\n")
+    await sdk.devices_l()
+    assert runner.commands[0].max_stdout_bytes is None
