@@ -31,12 +31,14 @@ Drive scripts in `/tmp` (not committed) importing the real `SubprocessAdbClient`
 | `install()` | `samples/android-native` debug APK installed |
 | `launch()` | app started; screenshot shows its Sign in screen |
 | `force_stop()` + `release()` | phone back to `available` |
+| `logcat()` | 27 MB / 279k lines; whole-buffer read needed a wider limit (defect 3) |
 
 Core loop proven end to end: discover, lease, install, launch, observe, release.
 
 ## Defects found
 
-Both are fixed on branch `architect/readme`, commits `4a9c2c4` and `824c6d1`.
+All three are fixed on branch `architect/readme`, commits `4a9c2c4`, `824c6d1` and
+`84e224b`.
 
 1. **WP02's sample app did not build as committed.** `:app:compileDebugKotlin` targets the
    JDK running Gradle while javac targets 17, so the build failed with "Inconsistent
@@ -49,13 +51,17 @@ Both are fixed on branch `architect/readme`, commits `4a9c2c4` and `824c6d1`.
    never reclaimed. Observed directly — a client killed mid-run left the phone `leased`
    with its session `active`. Fixed by starting both loops from the app lifespan.
 
+3. **`logcat()` failed non-deterministically.** The same call succeeded or failed depending
+   on how full the buffer was: measured ~33 MB against the 32 MiB stdout cap, so whether a
+   burst got captured depended on rotation timing. Fixed by letting `AdbCommand` carry a
+   per-command limit, raised only for logcat. Callers already bound what they keep.
+
 ## Not covered
 
 - MAUI. No `maui-android` workload on the host; WP07 stays `blocked`.
 - Multiple devices. One phone attached.
 - Reinstall over an existing package, upgrade paths, and uninstall.
-- `logcat()` on a busy device: the full dump exceeded the 32 MiB stdout bound and raised
-  `AdbCommandFailed`. Bounded by design, but a full-buffer read fails; use `since`.
+- A buffer large enough to exceed the new 256 MiB cap. Unlikely, but untested.
 
 ## Open issues
 
