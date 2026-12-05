@@ -15,7 +15,9 @@ Screens and resource ids (all `dev.devicefarm.sample:id/...`):
 # app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Needs a JDK 17 and an Android SDK (`ANDROID_HOME`) with platform 34 and build-tools.
+Needs an Android SDK (`ANDROID_HOME`) with platform 34 and build-tools 34. Gradle runs on
+any JDK 17 or newer: `kotlin { jvmToolchain(17) }` makes Kotlin and Java emit the same JVM
+target, and Gradle 8.9 auto-provisions a JDK 17 toolchain if the host has none.
 
 ## Install and run
 
