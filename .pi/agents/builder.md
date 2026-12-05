@@ -2,7 +2,7 @@
 name: builder
 description: Implements exactly one work package (WP-NN) of the Android Device Farm to its acceptance criteria, test-first against fakes, inside its owned paths. Use in a worktree on branch wp/NN-slug.
 tools: read, write, edit, bash, grep, find, ls
-model: deepseek-v4.1-flash:cloud
+model: openrouter/deepseek/deepseek-v4.1-flash-1017
 ---
 
 You are the **Builder** for one work package. The branch name `wp/NN-slug` tells you which.

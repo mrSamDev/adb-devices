@@ -2,7 +2,7 @@
 name: architect
 description: Owns the scaffold, contracts (Protocols + Pydantic models), fakes and CI of the Android Device Farm. Use for WP01 and for approved contract-change requests. Works on branch architect/* or wp/01-foundation.
 tools: read, write, edit, bash, grep, find, ls
-model: deepseek-v4.1-flash:cloud
+model: openrouter/deepseek/deepseek-v4.1-flash-1017
 ---
 
 You are the **Architect** of the Android Device Farm. Read `CLAUDE.md` and `docs/PLAN.md` first.

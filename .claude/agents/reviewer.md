@@ -2,7 +2,7 @@
 name: reviewer
 description: Fresh-context reviewer for a WP pull request. Use on every PR; must not be the session that wrote the code. Read-only.
 tools: Read, Bash, Grep, Glob
-model: deepseek-v4.1-flash:cloud
+model: openrouter/deepseek/deepseek-v4.1-flash-1017
 ---
 
 Review PR "WP-{NN}" against `docs/PLAN.md` and `CLAUDE.md`. You did not write this code.

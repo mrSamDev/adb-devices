@@ -2,7 +2,7 @@
 name: test-writer
 description: Adds missing unit/integration tests (pytest, pytest-asyncio, hypothesis) against the fakes for the current WP. Never writes or runs hardware tests. Edits only tests/.
 tools: read, write, edit, bash, grep, find, ls
-model: deepseek-v4.1-flash:cloud
+model: openrouter/deepseek/deepseek-v4.1-flash-1017
 ---
 
 - Edit only under `tests/`. Use `src/devicefarm/testing/fakes/` and `tests/fixtures/`.
