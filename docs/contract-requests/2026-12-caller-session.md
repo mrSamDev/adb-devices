@@ -12,9 +12,7 @@ Today `src/devicefarm/navigation/tools.py:37` declares:
 
 ```python
 class CallerSession(Protocol):
-    async def navigation_session(
-        self, caller: str, session_id: SessionId
-    ) -> NavigationSession: ...
+    async def navigation_session(self, caller: str, session_id: SessionId) -> NavigationSession: ...
 ```
 
 ## Why
@@ -68,7 +66,7 @@ async def navigation_session(
     self, caller: str, session_id: SessionId, action: str
 ) -> NavigationSession:
     session = await self._gate.open(session_id, action)  # ownership, lease, audit, lock
-    app = self._gate.installed(session)                  # install state
+    app = self._gate.installed(session)  # install state
     ...
 ```
 
