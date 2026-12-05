@@ -478,3 +478,23 @@ async def test_prebuilt_cancel_waits_for_the_copy_thread_and_removes_its_apk(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert not (request.output_dir / "app.apk").exists()
+
+
+async def test_prebuilt_stamps_the_requested_commit_without_verifying_it(tmp_path: Path) -> None:
+    """Documents a gap, not desired behaviour.
+
+    See docs/contract-requests/2026-12-build-provenance.md.
+
+    Nothing reads the worktree's HEAD or checks it is clean, so `commit_sha` in the manifest
+    is whatever the caller asked for. This test pins the current behaviour so that adding
+    verification makes it fail, rather than letting the gap pass unnoticed. `framework`
+    distinguishes the provider, but no field distinguishes "built from this commit" from
+    "found at this path".
+    """
+    request = request_for(tmp_path, project_file="dist/app-debug.apk")
+    (request.worktree / "dist").mkdir()
+    # Bytes the caller chose; the worktree is not a git repository at "c"*40, or at all.
+    (request.worktree / "dist" / "app-debug.apk").write_bytes(b"not from any commit")
+    out = await PrebuiltProvider(settings_for(tmp_path)).build(request)
+    assert out.manifest.commit_sha == "c" * 40
+    assert not (request.worktree / ".git").exists()
