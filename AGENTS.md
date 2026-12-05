@@ -79,6 +79,11 @@ Slash commands: `/kickoff-wp NN`, `/review-wp NN`, `/finish-wp`, `/contract-requ
   report which fixtures are synthetic.
 - Never fake a result you did not observe. Do not claim a command was run, a test passed
   or coverage was met unless you ran it and saw the output.
+- A security-relevant seam or feature ships with a mutation proof in its PR body: reverting
+  the core check must turn a named test red. Three cases in this repo passed with green tests
+  that never exercised the feature — a `wait` step in a scenario, the trace of a failed
+  `wait`, and the `CallerSession` authorisation boundary — so a suite passing is not
+  evidence on its own.
 
 ## Self-review before every commit
 1. Read your own full `git diff` as if someone else wrote it. Remove anything not needed

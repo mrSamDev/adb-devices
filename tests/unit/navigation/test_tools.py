@@ -49,7 +49,9 @@ class StubSessions:
         self.session = session
         self.asked: list[tuple[str, str]] = []
 
-    async def navigation_session(self, caller: str, session_id: SessionId) -> NavigationSession:
+    async def navigation_session(
+        self, caller: str, session_id: SessionId, action: str
+    ) -> NavigationSession:
         self.asked.append((caller, session_id))
         return self.session
 
@@ -58,7 +60,7 @@ class StubScreens:
     def __init__(self, bounds: Bounds = SCREEN) -> None:
         self.bounds = bounds
 
-    def screen_bounds(self, session: NavigationSession) -> Bounds:
+    async def screen_bounds(self, session: NavigationSession) -> Bounds:
         return self.bounds
 
 

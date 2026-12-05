@@ -42,8 +42,14 @@ class CallerSession(Protocol):
     never sees a serial or a device id, so it cannot act on a phone the caller does not hold.
     """
 
-    async def navigation_session(self, caller: str, session_id: SessionId) -> NavigationSession:
-        """Return the session's navigation bound to its installed package and adapter."""
+    async def navigation_session(
+        self, caller: str, session_id: SessionId, action: str
+    ) -> NavigationSession:
+        """Return the session's navigation bound to its installed package and adapter.
+
+        `action` is the tool name, so the audit row it writes names which tool acted; without
+        it the trail cannot tell `ui.save_path` from `ui.run_path`.
+        """
         ...
 
 
@@ -63,8 +69,12 @@ class SavedPathRepository(Protocol):
 class ScreenBounds(Protocol):
     """The visible rectangle of a phone's screen, in physical pixels."""
 
-    def screen_bounds(self, session: NavigationSession) -> Bounds:
-        """Return the rectangle for this session's phone, display override included."""
+    async def screen_bounds(self, session: NavigationSession) -> Bounds:
+        """Return the rectangle for this session's phone, display override included.
+
+        Async because the size lives on the phone (`wm size`), which a display override can
+        change mid-session; the real implementation cannot answer from memory.
+        """
         ...
 
 
@@ -159,7 +169,9 @@ async def save_path_tool(
     # A malformed name is a bad argument and must cost nothing on the phone, so it is refused
     # before the session is admitted.
     validated_name = _NAME.validate_python(name)
-    session = await services.sessions.navigation_session(services.caller, session_id)
+    session = await services.sessions.navigation_session(
+        services.caller, session_id, "ui.save_path"
+    )
     path = SavedPath(name=validated_name, package_id=session.package_id, steps=spec.steps)
     await services.paths.save_path(services.caller, path)
     return SavePathResult(name=path.name, package_id=path.package_id, steps=len(path.steps))
@@ -175,7 +187,7 @@ async def run_path_tool(
         StepFailedError: The path belongs to another package, or a step failed.
     """
     validated_name = _NAME.validate_python(name)
-    session = await services.sessions.navigation_session(services.caller, session_id)
+    session = await services.sessions.navigation_session(services.caller, session_id, "ui.run_path")
     path = await services.paths.load_path(services.caller, session.package_id, validated_name)
     trace = await session.run_path(path)
     return RunPathResult(
@@ -190,10 +202,12 @@ async def check_text_layout_tool(
     services: NavigationServices, session_id: SessionId
 ) -> LayoutCheckResult:
     """Report the text nodes of the caller's screen that cannot show their text."""
-    session = await services.sessions.navigation_session(services.caller, session_id)
+    session = await services.sessions.navigation_session(
+        services.caller, session_id, "ui.check_text_layout"
+    )
     screen = await session.inspector.inspect(session.serial)
     findings = await check_text_layout(
-        screen, services.screens.screen_bounds(session), session.serial, services.ellipsis
+        screen, await services.screens.screen_bounds(session), session.serial, services.ellipsis
     )
     return LayoutCheckResult(
         captured_at=screen.captured_at,
