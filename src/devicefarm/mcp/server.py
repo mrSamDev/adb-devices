@@ -16,9 +16,11 @@ from devicefarm.mcp.apps import register_app_tools
 from devicefarm.mcp.devices import register_device_tools
 from devicefarm.mcp.errors import failure_result, tool_not_found
 from devicefarm.mcp.evidence import register_evidence_tools
+from devicefarm.mcp.navigation import navigation_services
 from devicefarm.mcp.services import McpServices
 from devicefarm.mcp.sessions import SessionGate, holding_device_locks
 from devicefarm.mcp.ui import register_ui_tools
+from devicefarm.navigation.register import register_navigation_tools
 from devicefarm.security.auth import CALLER_NAME
 
 logger = logging.getLogger(__name__)
@@ -60,7 +62,10 @@ def create_mcp_server(
             set `BearerAuthenticator` and `RunnerSettings.known_callers` use.
         extra_registrar: Adds the tools of a module that does not own `mcp/`. One plain
             callable, not a registry, because only a work package with its own backend
-            needs it and `mcp/` keeps the decision of when its tools are added.
+            needs it and `mcp/` keeps the decision of when its tools are added. The
+            navigation tools are registered without it: the security review found that an
+            optional seam is one a caller forgets, so `mcp/navigation.py` is wired here
+            unconditionally.
 
     Raises:
         ConfigInvalid: `caller` is not a valid name or not a configured caller. The message
@@ -77,6 +82,7 @@ def create_mcp_server(
     register_app_tools(server, services, gate, caller)
     register_ui_tools(server, services, gate)
     register_evidence_tools(server, services, gate, caller)
+    register_navigation_tools(server, navigation_services(services, gate, caller))
     if extra_registrar is not None:
         extra_registrar(server)
     return server

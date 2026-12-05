@@ -28,6 +28,13 @@ _FIXED_MESSAGES: Final = {
     "adb_parse_error": "the phone returned output the farm cannot read; release the session",
     "display_restore_failed": "the phone's display settings could not be restored",
     "config_invalid": "the farm's configuration rejected the request",
+    # Saved-path codes can quote YAML values, which may be typed credentials.
+    "nav_path_already_exists": "a saved path of that name already exists for this app",
+    "nav_path_not_found": "no saved path of that name exists for this app",
+    "nav_path_package_mismatch": "that saved path belongs to another app; check the path "
+    "against the installed build",
+    "route_open_failed": "the route could not be opened; check the route name and the "
+    "app's route template",
     "device_farm_error": "the farm failed to handle this call; see the farm log",
 }
 

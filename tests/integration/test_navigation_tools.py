@@ -47,7 +47,9 @@ class OwnedSessions:
         self.session = session
         self.asked: list[tuple[str, str]] = []
 
-    async def navigation_session(self, caller: str, session_id: SessionId) -> NavigationSession:
+    async def navigation_session(
+        self, caller: str, session_id: SessionId, action: str
+    ) -> NavigationSession:
         self.asked.append((caller, session_id))
         if caller != "alice" or session_id != ALICE_SESSION:
             raise SessionNotFoundError(f"no session {session_id}", {"session_id": session_id})
@@ -55,7 +57,7 @@ class OwnedSessions:
 
 
 class FixedScreens:
-    def screen_bounds(self, session: NavigationSession) -> Bounds:
+    async def screen_bounds(self, session: NavigationSession) -> Bounds:
         return SCREEN
 
 
