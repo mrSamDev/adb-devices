@@ -16,7 +16,7 @@ from devicefarm.contracts.ids import AdbSerial, SessionId
 from devicefarm.contracts.models import Bounds, PackageId, UiNode
 from devicefarm.db.connection import migrate, open_database
 from devicefarm.navigation.layout import EllipsisHook, FindingKind
-from devicefarm.navigation.paths import BackStep, RouteStep, SavedPath
+from devicefarm.navigation.paths import BackStep, RouteStep, SavedPath, SavedStep
 from devicefarm.navigation.replay import NavigationSession
 from devicefarm.navigation.store import (
     NavPathAlreadyExistsError,
@@ -26,6 +26,7 @@ from devicefarm.navigation.store import (
 from devicefarm.navigation.tools import (
     NavigationServices,
     SavedPathRepository,
+    SavedPathSpec,
     check_text_layout_tool,
     run_path_tool,
     save_path_tool,
@@ -113,8 +114,10 @@ def services(
     paths: SavedPathStore,
     session: NavigationSession,
     ellipsis: EllipsisHook | None = None,
+    caller: str = "alice",
 ) -> NavigationServices:
     return NavigationServices(
+        caller=caller,
         paths=LocalPaths(paths),
         sessions=StubSessions(session),
         screens=StubScreens(),
@@ -122,10 +125,14 @@ def services(
     )
 
 
+def spec(*steps: SavedStep) -> SavedPathSpec:
+    return SavedPathSpec(steps=steps)
+
+
 async def test_save_path_stores_for_the_session_package(
     paths: SavedPathStore, session: NavigationSession
 ) -> None:
-    result = await save_path_tool(services(paths, session), "alice", SESSION, "login", LOGIN)
+    result = await save_path_tool(services(paths, session), SESSION, "login", spec(*LOGIN))
     assert (result.name, result.package_id, result.steps) == ("login", SAMPLE_PACKAGE, 1)
     stored = await paths.load(SAMPLE_PACKAGE, "login")
     assert stored.steps == LOGIN
@@ -134,9 +141,9 @@ async def test_save_path_stores_for_the_session_package(
 async def test_save_then_run_replays_what_was_saved(
     paths: SavedPathStore, session: NavigationSession, fake_adb: FakeAdbClient
 ) -> None:
-    await save_path_tool(services(paths, session), "alice", SESSION, "login", LOGIN)
-    result = await run_path_tool(services(paths, session), "alice", SESSION, "login")
-    assert [step.kind for step in result.trace.steps] == ["route"]
+    await save_path_tool(services(paths, session), SESSION, "login", spec(*LOGIN))
+    result = await run_path_tool(services(paths, session), SESSION, "login")
+    assert [step.kind for step in result.trace] == ["route"]
     assert fake_adb.phones[SERIAL].opened_uris == ["dfsample://login"]
 
 
@@ -145,15 +152,15 @@ async def test_a_saved_path_is_scoped_to_its_package(
 ) -> None:
     await paths.save(SavedPath(name="login", package_id=OTHER_PACKAGE, steps=LOGIN))
     with pytest.raises(NavPathNotFoundError):
-        await run_path_tool(services(paths, session), "alice", SESSION, "login")
+        await run_path_tool(services(paths, session), SESSION, "login")
 
 
 async def test_saving_a_taken_name_is_refused(
     paths: SavedPathStore, session: NavigationSession
 ) -> None:
-    await save_path_tool(services(paths, session), "alice", SESSION, "login", LOGIN)
+    await save_path_tool(services(paths, session), SESSION, "login", spec(*LOGIN))
     with pytest.raises(NavPathAlreadyExistsError):
-        await save_path_tool(services(paths, session), "alice", SESSION, "login", LOGIN)
+        await save_path_tool(services(paths, session), SESSION, "login", spec(*LOGIN))
 
 
 async def test_the_caller_is_the_one_the_boundary_is_asked_for(
@@ -161,8 +168,8 @@ async def test_the_caller_is_the_one_the_boundary_is_asked_for(
 ) -> None:
     await paths.save(SavedPath(name="login", package_id=SAMPLE_PACKAGE, steps=LOGIN))
     sessions = StubSessions(session)
-    boundary = NavigationServices(LocalPaths(paths), sessions, StubScreens())
-    result = await run_path_tool(boundary, "bob", SessionId("sess-2"), "login")
+    boundary = NavigationServices("bob", LocalPaths(paths), sessions, StubScreens())
+    result = await run_path_tool(boundary, SessionId("sess-2"), "login")
     assert sessions.asked == [("bob", "sess-2")]
     assert result.name == "login"
 
@@ -172,25 +179,24 @@ async def test_a_name_that_is_not_a_slug_fails_before_a_session_is_admitted(
     paths: SavedPathStore, session: NavigationSession, name: str
 ) -> None:
     sessions = StubSessions(session)
-    boundary = NavigationServices(LocalPaths(paths), sessions, StubScreens())
+    boundary = NavigationServices("alice", LocalPaths(paths), sessions, StubScreens())
     with pytest.raises(ValidationError):
-        await save_path_tool(boundary, "alice", SESSION, name, LOGIN)
+        await save_path_tool(boundary, SESSION, name, spec(*LOGIN))
     assert sessions.asked == []
 
 
-@pytest.mark.parametrize("steps", [(), tuple(BackStep(kind="back") for _ in range(51))])
-async def test_a_step_count_outside_the_bound_is_refused(
-    paths: SavedPathStore, session: NavigationSession, steps: tuple[BackStep, ...]
-) -> None:
+@pytest.mark.parametrize("count", [0, 51])
+async def test_a_step_count_outside_the_bound_is_refused(paths: SavedPathStore, count: int) -> None:
     with pytest.raises(ValidationError):
-        await save_path_tool(services(paths, session), "alice", SESSION, "login", steps)
+        SavedPathSpec(steps=tuple(BackStep(kind="back") for _ in range(count)))
+    # Nothing reached the phone: the tool checks step limits before it admits the session.
     assert await paths.list(SAMPLE_PACKAGE) == []
 
 
 async def test_check_text_layout_reports_a_clean_screen(
     paths: SavedPathStore, session: NavigationSession
 ) -> None:
-    result = await check_text_layout_tool(services(paths, session), "alice", SESSION)
+    result = await check_text_layout_tool(services(paths, session), SESSION)
     assert result.findings == ()
     assert result.text_nodes > 0
     assert result.captured_at == datetime(2026, 12, 4, 9, 0, tzinfo=UTC)
@@ -200,15 +206,7 @@ async def test_the_hook_turns_every_unmarked_label_into_a_finding(
     paths: SavedPathStore, session: NavigationSession
 ) -> None:
     """A hook that reports lost text everywhere is the worst case; the tool must pass it on."""
-    result = await check_text_layout_tool(
-        services(
-            paths,
-            session,
-            StubEllipsis(True),
-        ),
-        "alice",
-        SESSION,
-    )
+    result = await check_text_layout_tool(services(paths, session, StubEllipsis(True)), SESSION)
     assert len(result.findings) == result.text_nodes
     assert {finding.kind for finding in result.findings} == {FindingKind.ELLIPSIS_HOOK}
 
