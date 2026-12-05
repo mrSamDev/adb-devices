@@ -107,9 +107,11 @@ async def open_route(
         ) from err
     try:
         await adb.open_uri(serial, uri, package_id)
-    except DeviceFarmError as err:
+    except (DeviceFarmError, ValidationError) as err:
+        # `AdbClient.open_uri` validates the same URI again and may raise a bare pydantic
+        # error; without it here a bad template would reach the caller untyped.
         raise RouteOpenError(
-            f"opening route {route!r} failed: {err.message}",
+            f"opening route {route!r} failed: {err}",
             {"package_id": package_id, "route_length": len(route)},
         ) from err
 
@@ -141,7 +143,6 @@ class NavigationSession:
         self.automation = automation
         self.inspector = inspector
         self.adapter = adapter
-        self.clock = clock
 
     async def run_path(self, path: SavedPath) -> StepTrace:
         """Replay `path` against this session's phone.
@@ -265,8 +266,15 @@ class _StepRun:
                         {"step_index": index, "kind": step.kind},
                         code="unknown_step_kind",
                     )
-        except WaitTimedOutError:
-            raise
+        except WaitTimedOutError as err:
+            # Recorded before propagating, like every other failure: a scenario that dies in a
+            # wait is the case whose trace matters most.
+            self._state.entries.append(StepTraceEntry(index, step.kind, False))
+            raise StepFailedError(
+                f"step {index} ({step.kind}) failed: {err.message}",
+                {"step_index": index, "kind": step.kind},
+                code=err.code,
+            ) from err
         except DeviceFarmError as err:
             self._state.entries.append(StepTraceEntry(index, step.kind, False))
             raise StepFailedError(

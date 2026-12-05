@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 from typing import Annotated, Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
 
 from devicefarm.automation.selectors import Selector
 from devicefarm.automation.service import MAX_SWIPE_MS, MAX_TEXT_CHARS, MIN_SWIPE_MS, Point
@@ -54,10 +54,28 @@ class TapStep(_Document):
 
 
 class EnterTextStep(_Document):
-    """Type into the focused field; the same characters `ui.enter_text` accepts."""
+    """Type into the focused field; the same characters `ui.enter_text` accepts.
+
+    Parsing enforces what `UiAutomation` enforces, so a document that parses cannot fail
+    only at replay time on characters the input tool refuses.
+    """
 
     kind: Literal["enter_text"]
     text: str = Field(max_length=MAX_STEP_TEXT_CHARS)
+
+    @field_validator("text")
+    @classmethod
+    def _typeable(cls, text: str) -> str:
+        """Refuse what `UiAutomation` refuses, at parse time."""
+        if text.startswith("-"):
+            raise ValueError(
+                "text starts with '-', which the phone's input tool may read as an option"
+            )
+        if any(ord(char) not in range(0x20, 0x7F) for char in text):
+            raise ValueError("text has characters other than printable ASCII")
+        if "%" in text:
+            raise ValueError("text contains '%', which `input text` treats specially")
+        return text
 
 
 class SwipeStep(_Document):
