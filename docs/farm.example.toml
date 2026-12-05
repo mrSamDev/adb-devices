@@ -1,0 +1,28 @@
+# Operator file for `devicefarm mcp --config <this file>`.
+# Copy it outside the repo; never put a token in it, only an env: reference.
+
+# Private to the farm user (mode 0700) and outside every git worktree.
+data_dir = "/Users/you/.devicefarm"
+
+# The one caller this process acts for. It owns every session the tools reserve.
+caller = "claude-code"
+
+# The app repo's devicefarm.yaml (framework: android-native for now).
+repo_config = "/path/to/app/devicefarm.yaml"
+
+[tokens]
+# Name of the environment variable holding the token, set in .mcp.json "env".
+claude-code = "env:DF_TOKEN_CLAUDE_CODE"
+
+[build]
+# Existing directory, mode 0700, that holds the worktrees builds may read.
+worktree_root = "/Users/you/.devicefarm-worktrees"
+# Pinned by digest; a tag is refused. See docker/gradle/README.md.
+gradle_image = "localhost:5000/df-gradle@sha256:REPLACE_WITH_DIGEST"
+# docker_bin = "docker"
+# container_user = "1000:1000"
+# cpus = 2.0
+# memory = "4g"
+# pids = 512
+# gradle_network = "none"
+# https_proxy = "http://proxy:3128"

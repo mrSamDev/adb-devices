@@ -56,10 +56,16 @@ uv run pre-commit install --install-hooks
 tools/new_wp_worktree.sh 03     # worktree + branch for a work package
 ```
 
-Here's the honest part: the pieces exist and are tested, the app factory, the MCP server
-builder, the schedulers, the stores, but nothing wires them into a started process yet, so
-there's no `uvicorn` line to copy. Until that lands the farm runs under its tests.
-[docs/HANDOFF.md](docs/HANDOFF.md) tracks it.
+To serve the MCP tools to Claude Code, copy [docs/farm.example.toml](docs/farm.example.toml)
+outside the repo and fill it in, then export `DEVICEFARM_CONFIG` (its path) and
+`DF_TOKEN_CLAUDE_CODE` (any long random string) before opening the repo in Claude Code. The
+root [.mcp.json](.mcp.json) starts `devicefarm mcp --config $DEVICEFARM_CONFIG` over stdio.
+The process runs discovery, the lease-expiry sweep and the build workers beside the tools.
+
+Not wired yet: the REST server has no entry point (only `create_app`), and `app.build` needs the
+Gradle image pinned by digest, which in turn needs a registry (see
+[docker/gradle/README.md](docker/gradle/README.md)). The phone must be awake and unlocked;
+nothing in the farm wakes or unlocks it. [docs/HANDOFF.md](docs/HANDOFF.md) tracks the rest.
 
 ## Tests
 

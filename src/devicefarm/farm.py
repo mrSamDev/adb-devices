@@ -1,0 +1,218 @@
+"""Operator configuration and the process that serves the MCP tools over stdio."""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from contextlib import AsyncExitStack
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated
+
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+
+from devicefarm.adapters.android_native import AndroidNativeAdapter
+from devicefarm.adb.client import SubprocessAdbClient
+from devicefarm.adb.runner import SubprocessRunner
+from devicefarm.app import (
+    ServerConfig,
+    Wiring,
+    build_core,
+    maintenance,
+    prepare_data_dir,
+    prepare_private_dir,
+)
+from devicefarm.automation.foreground import UiAutomatorForeground
+from devicefarm.automation.inspector import UiAutomatorInspector
+from devicefarm.automation.service import UiAutomation
+from devicefarm.build.docker import ContainerLimits
+from devicefarm.build.plugins import discover_providers, installed_entry_points
+from devicefarm.build.providers import BuildSettings
+from devicefarm.clock import SystemClock
+from devicefarm.config import load_repo_config
+from devicefarm.contracts.errors import ConfigInvalid
+from devicefarm.mcp.server import restore_display_on_start, serve_stdio
+from devicefarm.mcp.services import McpServices, ResetMode
+from devicefarm.security.auth import BearerAuthenticator
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from devicefarm.app import FarmCore
+    from devicefarm.contracts.protocols import AdbClient, Clock
+
+_ENV_REF_PREFIX = "env:"
+
+
+class BuildSettingsFile(BaseModel):
+    """`[build]` table: where builds run and how the container is limited."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    worktree_root: Path
+    gradle_image: str
+    docker_bin: str = "docker"
+    container_user: str = "1000:1000"
+    cpus: Annotated[float, Field(gt=0)] = 2.0
+    memory: str = "4g"
+    pids: Annotated[int, Field(gt=0)] = 512
+    gradle_network: str = "none"
+    https_proxy: str | None = None
+
+
+class FarmSettings(BaseModel):
+    """The operator's TOML file for one MCP process.
+
+    `tokens` maps each caller name to an `env:NAME` reference, never a literal. `caller` is
+    the one name this process acts for; it must be a key of `tokens`.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    data_dir: Path
+    caller: str
+    repo_config: Path
+    tokens: dict[str, Annotated[str, Field(pattern=r"^env:[A-Z][A-Z0-9_]*$")]]
+    build: BuildSettingsFile
+
+
+def load_farm_settings(path: Path) -> FarmSettings:
+    """Read and validate the operator file.
+
+    Raises:
+        ConfigInvalid: The file cannot be read, is not TOML, or fails validation; the
+            message names the file and the first offending field.
+    """
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    except OSError as err:
+        raise ConfigInvalid(f"cannot read {path}: {err.strerror}", {"path": str(path)}) from err
+    except tomllib.TOMLDecodeError as err:
+        raise ConfigInvalid(f"{path} is not valid TOML: {err}", {"path": str(path)}) from err
+    try:
+        return FarmSettings.model_validate(raw)
+    except ValidationError as err:
+        first = err.errors(include_input=False)[0]
+        field = ".".join(str(part) for part in first["loc"]) or "document"
+        raise ConfigInvalid(
+            f"{path} is invalid at {field}: {first['msg']}", {"path": str(path), "field": field}
+        ) from err
+
+
+def resolve_tokens(settings: FarmSettings, environ: Mapping[str, str]) -> dict[str, SecretStr]:
+    """Replace each `env:NAME` reference with the variable's value.
+
+    Raises:
+        ConfigInvalid: A referenced variable is unset or empty, or `caller` has no token.
+    """
+    if settings.caller not in settings.tokens:
+        raise ConfigInvalid(
+            f"caller {settings.caller!r} has no entry in [tokens]; add it or change caller",
+            {"caller": settings.caller},
+        )
+    tokens: dict[str, SecretStr] = {}
+    for name, reference in settings.tokens.items():
+        variable = reference.removeprefix(_ENV_REF_PREFIX)
+        value = environ.get(variable)
+        if not value:
+            raise ConfigInvalid(
+                f"token for caller {name!r} refers to {variable}, which is unset or empty; "
+                "export it in the environment the server starts with",
+                {"caller": name, "variable": variable},
+            )
+        tokens[name] = SecretStr(value)
+    return tokens
+
+
+@dataclass(frozen=True, slots=True)
+class McpFarm:
+    """The MCP tools' backends plus what the process must keep running beside them."""
+
+    services: McpServices
+    core: FarmCore
+    config: ServerConfig
+    callers: frozenset[str]
+
+
+def builds_root(data_dir: Path) -> Path:
+    """Where published builds live; the `AdbClient` may install only from here."""
+    return data_dir.resolve() / "builds"
+
+
+async def open_mcp(
+    stack: AsyncExitStack,
+    settings: FarmSettings,
+    environ: Mapping[str, str],
+    adb: AdbClient,
+    clock: Clock,
+) -> McpFarm:
+    """Build every service the MCP tools use; connections close with `stack`.
+
+    `adb` must install only from `builds_root(settings.data_dir)`.
+    """
+    tokens = resolve_tokens(settings, environ)
+    config = ServerConfig(tokens=tokens, data_dir=settings.data_dir)
+    adapter = AndroidNativeAdapter.from_repo_config(await load_repo_config(settings.repo_config))
+    euid = os.geteuid()
+    data_dir = prepare_data_dir(config.data_dir, euid)
+    build = settings.build
+    providers = discover_providers(
+        BuildSettings(
+            worktree_root=build.worktree_root,
+            output_root=prepare_private_dir(data_dir / "outputs", euid),
+            log_root=prepare_private_dir(data_dir / "build-logs", euid),
+            docker_bin=build.docker_bin,
+            gradle_image=build.gradle_image,
+            container_user=build.container_user,
+            limits=ContainerLimits(build.cpus, build.memory, build.pids),
+            gradle_network=build.gradle_network,
+            https_proxy=build.https_proxy,
+        ),
+        installed_entry_points(),
+    )
+    wiring = Wiring(
+        adb, clock, providers, BearerAuthenticator(dict(tokens)), frozenset(tokens), euid
+    )
+    core = await build_core(stack, config, wiring)
+    inspector = UiAutomatorInspector(adb, clock)
+    api = core.services
+    services = McpServices(
+        leases=api.leases,
+        registry=api.registry,
+        runner=api.runner,
+        jobs=api.jobs,
+        artifacts=api.artifacts,
+        audit=api.audit,
+        sessions_conn=api.sessions_conn,
+        adb=adb,
+        automation=UiAutomation(adb, inspector, adapter),
+        display=core.display,
+        adapter=adapter,
+        inspector=inspector,
+        clock=clock,
+        foreground=UiAutomatorForeground(adb),
+        reset_modes=frozenset({ResetMode.CLEAR_DATA}),
+        records=core.records,
+        locks=core.locks,
+    )
+    return McpFarm(services, core, config, frozenset(tokens))
+
+
+async def run_mcp(settings: FarmSettings, environ: Mapping[str, str], adb_path: Path) -> None:
+    """Serve the MCP tools for `settings.caller` over stdio until the client leaves.
+
+    Starts the build workers, the discovery loop and the lease-expiry sweep alongside, and
+    restores any display override a crashed run left on a phone before the first reservation.
+    """
+    adb = SubprocessAdbClient(
+        SubprocessRunner(adb_path, {"PATH": environ.get("PATH", ""), "HOME": environ["HOME"]}),
+        builds_root(settings.data_dir),
+    )
+    async with AsyncExitStack() as stack:
+        farm = await open_mcp(stack, settings, environ, adb, SystemClock())
+        await restore_display_on_start(farm.core.display)
+        async with (
+            farm.core.runner.running(),
+            maintenance(farm.config, farm.core.services, farm.core.discovery),
+        ):
+            await serve_stdio(farm.services, settings.caller, farm.callers)
