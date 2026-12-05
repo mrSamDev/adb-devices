@@ -170,3 +170,17 @@ def test_writing_outside_the_paths_dir_is_refused(tmp_path: Path) -> None:
     path = SavedPath(name="login", package_id=PACKAGE, steps=(BackStep(kind="back"),))
     with pytest.raises(ValueError, match="directly inside"):
         write_path_file(tmp_path / "outside.yaml", paths_dir, path)
+
+
+def test_a_refused_document_does_not_echo_its_values(tmp_path: Path) -> None:
+    """A saved path can hold typed credentials; the refusal must not quote them."""
+    file = tmp_path / "leaky.yaml"
+    file.write_text(
+        "version: 1\nname: x\npackage_id: org.example.x\nsteps:\n"
+        '  - kind: wait\n    target:\n      text: "my-password-123"\n'
+        "    max_attempts: 99999\n"
+    )
+    with pytest.raises(ValueError, match="not a saved path") as err:
+        read_path_file(file, tmp_path)
+    assert "my-password-123" not in str(err.value)
+    assert "steps.0" in str(err.value)
