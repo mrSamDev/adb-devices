@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Annotated, Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
 from devicefarm.automation.selectors import Selector, find_nodes, resolve_node
 from devicefarm.contracts.errors import DeviceFarmError, ErrorDetail
@@ -133,6 +133,7 @@ class ScenarioRun:
                 await self._run_saved_step(index, step)
                 return 1
             case _:
+                # Unreachable through `Scenario`, which refuses an unknown kind.
                 raise _StepFailedError(
                     index,
                     step.kind,
@@ -234,11 +235,3 @@ def run_scenario(scenario: Scenario, session: NavigationSession) -> ScenarioRun:
         ValueError: `scenario.package_id` is not the session's package.
     """
     return ScenarioRun(scenario, session)
-
-
-def parse_scenario(raw: object) -> Scenario:
-    """Validate a scenario document, turning a schema failure into a `ValueError`."""
-    try:
-        return Scenario.model_validate(raw)
-    except ValidationError as err:
-        raise ValueError(f"not a scenario: {err}") from err

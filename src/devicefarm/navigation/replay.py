@@ -258,6 +258,8 @@ class _StepRun:
                 case WaitStep():
                     return await session.wait_for(step.target, step.max_attempts, index)
                 case _:
+                    # Unreachable through `SavedPath`, which refuses an unknown kind; a future
+                    # step kind added to the union but not here lands in this branch.
                     raise StepFailedError(
                         f"step {index} has an unknown kind {step.kind!r}",
                         {"step_index": index, "kind": step.kind},

@@ -9,7 +9,6 @@ both succeed.
 
 from __future__ import annotations
 
-import asyncio
 import sqlite3
 import uuid
 from pathlib import Path
@@ -141,8 +140,3 @@ def write_path_file(file: Path, path: SavedPath) -> None:
         yaml.safe_dump(path.model_dump(mode="json"), sort_keys=False, allow_unicode=False),
         encoding="utf-8",
     )
-
-
-async def read_path_file_async(file: Path) -> SavedPath:
-    """`read_path_file` off the event loop; reading a repo file is blocking I/O."""
-    return await asyncio.to_thread(read_path_file, file)

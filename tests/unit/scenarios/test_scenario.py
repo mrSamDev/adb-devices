@@ -168,3 +168,23 @@ def test_a_scenario_is_bounded_in_length() -> None:
     steps = tuple(BackStep(kind="back") for _ in range(MAX_SCENARIO_STEPS + 1))
     with pytest.raises(ValueError, match="at most 50"):
         Scenario(name="x", package_id=SAMPLE_PACKAGE, steps=steps)
+
+
+async def test_assert_text_fails_when_the_selector_matches_nothing(
+    session: NavigationSession,
+) -> None:
+    steps = (AssertTextStep(kind="assert_text", target=Selector(test_id="absent"), text="x"),)
+    with pytest.raises(ScenarioFailedError) as err:
+        await run_scenario(scenario(*steps), session)()
+    assert err.value.code == "selector_not_found"
+    assert err.value.details == {"step_index": 0, "kind": "assert_text"}
+
+
+async def test_assert_text_fails_when_the_selector_matches_several_nodes(
+    session: NavigationSession,
+) -> None:
+    """`Sign in` labels two nodes in the recorded screen; an assertion must not guess."""
+    steps = (AssertTextStep(kind="assert_text", target=Selector(text="Sign in"), text="Sign in"),)
+    with pytest.raises(ScenarioFailedError) as err:
+        await run_scenario(scenario(*steps), session)()
+    assert err.value.code == "ambiguous_selector"
