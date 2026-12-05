@@ -108,6 +108,22 @@ async def test_stdout_over_the_limit_fails_and_stops_the_process(tmp_path: Path)
     assert "1000" in err.value.message
 
 
+async def test_a_command_can_raise_its_own_stdout_limit(tmp_path: Path) -> None:
+    """logcat reads a log buffer that is legitimately larger than the default limit."""
+    runner = runner_for(script(tmp_path, "printf 'x%.0s' $(seq 1 5000)\n"), max_stdout_bytes=1000)
+    raised = AdbCommand(AdbOperation.LOGCAT, (), None, 5, max_stdout_bytes=10_000)
+    assert len(await runner.run(raised)) == 5000
+
+
+async def test_a_command_limit_does_not_raise_another_commands_limit(tmp_path: Path) -> None:
+    """The override is per command: one wide read must not loosen the next one."""
+    runner = runner_for(script(tmp_path, "printf 'x%.0s' $(seq 1 5000)\n"), max_stdout_bytes=1000)
+    wide = AdbCommand(AdbOperation.LOGCAT, (), None, 5, max_stdout_bytes=10_000)
+    assert len(await runner.run(wide)) == 5000
+    with pytest.raises(AdbCommandFailed):
+        await runner.run(AdbCommand(AdbOperation.DEVICES, timeout_seconds=5))
+
+
 async def test_stderr_in_errors_is_truncated(tmp_path: Path) -> None:
     runner = runner_for(
         script(tmp_path, "head -c 100000 /dev/zero | tr '\\0' x >&2\nexit 2\n"), max_stderr_bytes=64

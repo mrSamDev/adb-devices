@@ -468,3 +468,65 @@ async def test_reserve_keeps_original_error_when_cleanup_also_fails(
     await conn.commit()
     with pytest.raises(DeviceFarmError, match="session open"):
         await service.reserve(LeaseRequest(owner="b", device_id=device_id("pixel_7")))
+
+
+async def test_sweep_loop_reclaims_a_lease_its_owner_abandoned(
+    conn: aiosqlite.Connection, fake_adb: FakeAdbClient, clock: FakeClock
+) -> None:
+    """The loop, not a manual sweep, must return a dead agent's phone to the pool."""
+    service = make_service(conn, fake_adb, clock)
+    session, lease = await service.reserve(
+        LeaseRequest(owner="dead-agent", device_id=device_id("galaxy_a35"))
+    )
+    stop = asyncio.Event()
+    loop = asyncio.create_task(service.sweep_until_stopped(stop, 0))
+
+    # Nothing is expired yet: the first pass must leave the lease alone, or a live agent
+    # would lose its phone every interval.
+    await asyncio.sleep(0)
+    assert await session_state(conn, session) == "active"
+
+    clock.advance(TTL + timedelta(seconds=1))
+    await asyncio.sleep(0.05)
+    assert await session_state(conn, session) == "expired"
+    assert await device_row(conn, lease.device_id) == ("available", None)
+
+    stop.set()
+    await asyncio.wait_for(loop, 5)
+
+
+async def test_sweep_loop_survives_a_failed_pass_and_keeps_sweeping(
+    conn: aiosqlite.Connection, fake_adb: FakeAdbClient, clock: FakeClock
+) -> None:
+    """A database failure must not end the loop; the next tick still reclaims the phone."""
+    service = make_service(conn, fake_adb, clock)
+    await service.reserve(LeaseRequest(owner="dead-agent", device_id=device_id("pixel_7")))
+    stop = asyncio.Event()
+    loop = asyncio.create_task(service.sweep_until_stopped(stop, 0))
+
+    await conn.execute(
+        "CREATE TRIGGER blocked BEFORE UPDATE OF state ON sessions "
+        "BEGIN SELECT RAISE(ABORT, 'locked'); END"
+    )
+    await conn.commit()
+    clock.advance(TTL + timedelta(seconds=1))
+    await asyncio.sleep(0.05)
+    assert loop.done() is False, "a failed sweep must not end the loop"
+    assert await session_state(conn, SessionId("sess-1")) == "active"
+
+    await conn.execute("DROP TRIGGER blocked")
+    await conn.commit()
+    await asyncio.sleep(0.05)
+    assert await session_state(conn, SessionId("sess-1")) == "expired"
+
+    stop.set()
+    await asyncio.wait_for(loop, 5)
+
+
+async def test_sweep_loop_stops_on_the_event(
+    conn: aiosqlite.Connection, fake_adb: FakeAdbClient, clock: FakeClock
+) -> None:
+    service = make_service(conn, fake_adb, clock)
+    stop = asyncio.Event()
+    stop.set()
+    await asyncio.wait_for(service.sweep_until_stopped(stop, 3_600), 5)

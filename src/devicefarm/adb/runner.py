@@ -67,6 +67,13 @@ class AdbCommand:
     args: tuple[str, ...] = ()
     serial: AdbSerial | None = None
     timeout_seconds: float = 30.0
+    max_stdout_bytes: int | None = None
+    """Overrides the runner's limit for this command; None keeps the runner's own.
+
+    Only for a command whose output is legitimately unbounded (a log buffer). Everything
+    else must stay bounded, because a truncated listing or XML parse would silently read
+    as valid input.
+    """
 
 
 class CommandRunner(Protocol):
@@ -171,16 +178,17 @@ class SubprocessRunner:
     ) -> tuple[bytes, bytes]:
         if process.stdout is None or process.stderr is None:
             raise AdbCommandFailed("adb process has no output pipes", details)
+        bound = command.max_stdout_bytes or self._max_stdout_bytes
         too_large = False
         try:
             async with asyncio.TaskGroup() as group:
-                out = group.create_task(_read_bounded(process.stdout, self._max_stdout_bytes))
+                out = group.create_task(_read_bounded(process.stdout, bound))
                 err = group.create_task(_read_truncated(process.stderr, self._max_stderr_bytes))
         except* _OutputTooLarge:
             too_large = True
         if too_large:
             raise AdbCommandFailed(
-                f"adb {command.operation.value} output exceeded {self._max_stdout_bytes} bytes",
+                f"adb {command.operation.value} output exceeded {bound} bytes",
                 details,
             )
         await process.wait()

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import sqlite3
 import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from pathlib import Path
 
 import aiosqlite
@@ -17,7 +19,7 @@ from devicefarm.app import ServerConfig, _require_private_database_files, create
 from devicefarm.build.store import BuildStore
 from devicefarm.contracts.errors import ConfigInvalid
 from devicefarm.contracts.ids import BuildId, JobId
-from devicefarm.contracts.states import Framework
+from devicefarm.contracts.states import DeviceStatus, Framework
 from devicefarm.db.connection import migrate, open_database
 from devicefarm.jobs.runner import (
     BuildJobRequest,
@@ -26,7 +28,9 @@ from devicefarm.jobs.runner import (
     RunnerSettings,
 )
 from devicefarm.jobs.store import JobStore
+from devicefarm.scheduling.service import LeaseRequest
 from devicefarm.testing.fakes import FakeAdbClient, FakeBuildProvider, FakeClock
+from tests.conftest import SERIALS
 from tests.integration.api_farm import ALICE, BOB, SHA
 
 pytestmark = pytest.mark.integration
@@ -495,3 +499,64 @@ def test_database_file_owned_by_another_user_is_refused(tmp_path: Path) -> None:
     database.chmod(0o600)
     with pytest.raises(ConfigInvalid, match="owned by uid"):
         _require_private_database_files(database, os.geteuid() + 1)
+
+
+async def test_lifespan_populates_the_registry_without_any_request(
+    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
+) -> None:
+    """Discovery must run as a background loop, not only when a caller asks.
+
+    Before this, nothing in `src/` ever started `DiscoveryService.run`: the registry changed
+    only if something called `reconcile()` by hand, so a freshly started farm list no
+    devices until its first request.
+    """
+    app, _ = build_app(config(tmp_path), clock, fake_adb)
+    async with app.router.lifespan_context(app):
+        for _ in range(100):
+            devices = await app.state.services.registry.list_devices()
+            if devices:
+                break
+            await asyncio.sleep(0.01)
+        else:
+            pytest.fail("no device reached the registry: discovery loop is not running")
+        assert {d.adb_serial for d in devices} <= set(SERIALS.values())
+
+
+async def test_lifespan_reclaims_an_expired_lease_without_any_request(
+    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
+) -> None:
+    """The expiry sweep must run as a loop, or a dead owner strands its phone."""
+    fast = ServerConfig(tokens=TOKENS, data_dir=tmp_path / "farm", sweep_interval_seconds=0.01)
+    app, _ = build_app(fast, clock, fake_adb)
+    async with app.router.lifespan_context(app):
+        services = app.state.services
+        for _ in range(100):
+            if await services.registry.list_devices():
+                break
+            await asyncio.sleep(0.01)
+        session, lease = await services.leases.reserve(LeaseRequest(owner="dead-agent"))
+        clock.advance(timedelta(seconds=901))  # past the default 900 s TTL
+        for _ in range(200):
+            device = next(
+                d for d in await services.registry.list_devices() if d.id == lease.device_id
+            )
+            if device.status is DeviceStatus.AVAILABLE:
+                break
+            await asyncio.sleep(0.01)
+        else:
+            pytest.fail("expired lease never reclaimed: sweep loop is not running")
+        async with services.sessions_conn.execute(
+            "SELECT state FROM sessions WHERE id = ?", (session,)
+        ) as cur:
+            row = await cur.fetchone()
+        assert row == ("expired",)
+
+
+async def test_shutdown_lets_the_maintenance_loops_exit(
+    tmp_path: Path, clock: FakeClock, fake_adb: FakeAdbClient
+) -> None:
+    """Leaving the lifespan must stop the loops rather than cancel them mid-pass."""
+    app, _ = build_app(config(tmp_path), clock, fake_adb)
+    async with app.router.lifespan_context(app):
+        await asyncio.sleep(0.05)
+    assert not hasattr(app.state, "services")

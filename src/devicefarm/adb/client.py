@@ -41,6 +41,9 @@ _PACKAGE_ID: Final[TypeAdapter[str]] = TypeAdapter(PackageId)
 _APP_URI: Final[TypeAdapter[str]] = TypeAdapter(AppUri)
 _QUICK_SECONDS: Final = 15.0
 _SLOW_SECONDS: Final = 120.0
+# Generous but still bounded: a Samsung M32's buffer measured ~33 MB on hardware. The cap
+# exists so a runaway log cannot exhaust the host, not to limit a normal read.
+_LOGCAT_MAX_BYTES: Final = 256 * 1024 * 1024
 _LOGCAT_TIME_FORMAT: Final = "%m-%d %H:%M:%S.000"
 
 
@@ -254,15 +257,27 @@ class SubprocessAdbClient:
         await self._shell(serial, "input", "keyevent", "KEYCODE_BACK")
 
     async def logcat(self, serial: AdbSerial, since: datetime | None) -> str:
-        """Return a logcat dump, from `since` (converted to UTC) if given."""
+        """Return a logcat dump, from `since` (converted to UTC) if given.
+
+        The whole log buffer is read, so this is the one command allowed past the runner's
+        default output limit: the buffer is legitimately larger than it and grows with use.
+        Callers bound what they keep (`diagnostics.logcat` takes `max_bytes`), which is the
+        right place to truncate, because a half-read log still parses while a failed
+        command loses the evidence entirely.
+        """
         args = ["-d"]
         if since is not None:
             if since.utcoffset() is None:
                 raise AdbCommandFailed("logcat `since` must be timezone-aware", {"serial": serial})
             args += ["-T", since.astimezone(UTC).strftime(_LOGCAT_TIME_FORMAT)]
-        return await self._host(
-            AdbOperation.LOGCAT, *args, serial=serial, timeout_seconds=_SLOW_SECONDS
+        command = AdbCommand(
+            AdbOperation.LOGCAT,
+            tuple(args),
+            serial,
+            timeout_seconds=_SLOW_SECONDS,
+            max_stdout_bytes=_LOGCAT_MAX_BYTES,
         )
+        return (await self._runner.run(command)).decode(errors="replace")
 
 
 def _package(package_id: str) -> str:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import stat
 import uuid
@@ -24,6 +25,7 @@ from devicefarm.contracts.errors import ConfigInvalid
 from devicefarm.contracts.ids import BuildId, JobId, SessionId
 from devicefarm.db.connection import migrate, open_database
 from devicefarm.discovery.registry import DeviceRegistry
+from devicefarm.discovery.service import DiscoveryService
 from devicefarm.jobs.runner import JobRunner, RunnerSettings
 from devicefarm.jobs.store import JobStore
 from devicefarm.scheduling.service import LeaseService, SchedulerSettings
@@ -60,6 +62,10 @@ class ServerConfig(BaseModel):
     max_queued: Annotated[int, Field(ge=1, le=10_000)] = 8
     max_active_per_caller: Annotated[int, Field(ge=1, le=1_000)] = 4
     lease_ttl_seconds: Annotated[int, Field(ge=1, le=86_400)] = 900
+    discovery_interval_seconds: Annotated[float, Field(gt=0, le=3_600)] = 30.0
+    # Shorter than the default TTL so a dead owner's phone is reclaimable within the
+    # quarter-hour, not an hour after it died.
+    sweep_interval_seconds: Annotated[float, Field(gt=0, le=3_600)] = 60.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,14 +104,16 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async with AsyncExitStack() as stack:
-            services, runner = await _build_services(stack, config, wiring)
+            services, runner, discovery = await _build_services(stack, config, wiring)
             await stack.enter_async_context(runner.running())
             app.state.services = services
             mount = Mount("/", app=create_api(services))
             app.router.routes.append(mount)
             # Registered after the runner and connections, so it runs before they close.
             stack.callback(_unmount, app, mount)
-            yield
+            async with _maintenance(config, services, discovery) as stop:
+                yield
+                stop.set()
 
     # The API app mounted in the lifespan serves its own docs behind the token; docs routes
     # on this outer app would be reachable without one.
@@ -119,11 +127,36 @@ def _unmount(app: FastAPI, mount: Mount) -> None:
     del app.state.services
 
 
+@asynccontextmanager
+async def _maintenance(
+    config: ServerConfig, services: ApiServices, discovery: DiscoveryService
+) -> AsyncIterator[asyncio.Event]:
+    """Run the discovery and expiry-sweep loops for the duration of the block.
+
+    Both are periodic background work the farm cannot do correctly by request alone:
+    without discovery the registry only changes when a caller asks, and without the sweep a
+    lease whose owner died is never reclaimed. `stop` is set on the way out so a loop
+    waiting on its interval returns immediately instead of being cancelled mid-pass; the
+    `TaskGroup` still cancels anything that overruns.
+    """
+    stop = asyncio.Event()
+    async with asyncio.TaskGroup() as group:
+        group.create_task(discovery.run(stop, config.discovery_interval_seconds), name="discovery")
+        group.create_task(
+            services.leases.sweep_until_stopped(stop, config.sweep_interval_seconds),
+            name="expiry-sweep",
+        )
+        try:
+            yield stop
+        finally:
+            stop.set()
+
+
 async def _build_services(
     stack: AsyncExitStack,
     config: ServerConfig,
     wiring: _Wiring,
-) -> tuple[ApiServices, JobRunner]:
+) -> tuple[ApiServices, JobRunner, DiscoveryService]:
     adb, clock, providers = wiring.adb, wiring.clock, wiring.providers
     data_dir = _prepare_data_dir(config.data_dir, wiring.euid)
     output_root = _prepare_output_root(data_dir / "outputs", wiring.euid)
@@ -165,7 +198,7 @@ async def _build_services(
         sessions_conn=read_conn,
         adb=adb,
     )
-    return services, runner
+    return services, runner, DiscoveryService(adb, services.registry)
 
 
 def _prepare_output_root(output_root: Path, euid: int) -> Path:
