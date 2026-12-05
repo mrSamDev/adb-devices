@@ -6,6 +6,8 @@ the session row. Every state change is a conditional UPDATE checked by `rowcount
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -177,6 +179,32 @@ class LeaseService:
             LeaseExpired: The session is unknown or already ended.
         """
         return await self._end(session_id, SessionState.RELEASED)
+
+    async def sweep_until_stopped(self, stop: asyncio.Event, interval_seconds: float) -> None:
+        """Sweep every `interval_seconds` until `stop` is set.
+
+        Without this loop nothing reclaims a lease whose owner died: no process renews the
+        heartbeat, the row stays `active`, and the phone stays out of the pool until a
+        human sweeps it. A failed sweep is logged and retried on the next tick, the same
+        way discovery treats a failed pass; cancellation propagates.
+
+        Args:
+            stop: Set to end the loop.
+            interval_seconds: Delay between sweeps. Must be shorter than the lease TTL, or
+                a phone sits dead for a whole interval before anyone notices.
+        """
+        while not stop.is_set():
+            try:
+                swept = await self.sweep_expired()
+            except DeviceFarmError as err:
+                logger.warning(
+                    "expiry_sweep_failed", extra={"code": err.code, "error_message": err.message}
+                )
+            else:
+                for session_id in swept:
+                    logger.info("lease_expired", extra={"session_id": session_id})
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), interval_seconds)
 
     async def sweep_expired(self) -> list[SessionId]:
         """End every active session whose lease ran out; return the ones swept."""
