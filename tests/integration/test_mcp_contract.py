@@ -9,7 +9,8 @@ from typing import Any
 import pytest
 from mcp import Client
 
-from tests.integration.mcp_farm import McpFarm
+from devicefarm.mcp.server import FarmMcpServer, create_mcp_server
+from tests.integration.mcp_farm import CALLERS, McpFarm
 
 pytestmark = pytest.mark.integration
 
@@ -195,3 +196,28 @@ async def test_a_foreign_session_changes_nothing_anywhere(mcp_farm: McpFarm, too
     assert await mcp_farm.services.registry.list_devices() == devices_before
     still_alice = await mcp_farm.ok("alice", "device.heartbeat", session_id=session_id)
     assert still_alice["lease_id"] == session_id
+
+
+async def test_without_a_registrar_the_tool_list_is_the_documented_one(mcp_farm: McpFarm) -> None:
+    server = create_mcp_server(mcp_farm.services, "alice", CALLERS)
+    async with Client(server) as client:
+        assert {tool.name for tool in (await client.list_tools()).tools} == set(SCHEMAS)
+
+
+async def test_a_registrar_adds_its_tool_to_the_list_and_the_tool_answers(
+    mcp_farm: McpFarm,
+) -> None:
+    def register_echo(server: FarmMcpServer) -> None:
+        @server.tool(name="probe.echo")
+        async def probe_echo() -> str:
+            """Reply with a fixed value so the call has an observable result."""
+            return "pong"
+
+    server = create_mcp_server(mcp_farm.services, "alice", CALLERS, register_echo)
+    async with Client(server) as client:
+        assert {tool.name for tool in (await client.list_tools()).tools} == set(SCHEMAS) | {
+            "probe.echo"
+        }
+        result = await client.call_tool("probe.echo", {})
+    assert not result.is_error, result.content
+    assert [content.text for content in result.content] == ["pong"]

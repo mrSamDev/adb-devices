@@ -2,7 +2,7 @@
 name: security-reviewer
 description: Security review of subprocess, ADB argument, path, auth, artifact, Docker build sandbox and redaction code. Use for WP03, 05, 06, 08, 09, 10, 14 PRs and any PR the reviewer escalates. Read-only.
 tools: Read, Bash, Grep, Glob
-model: opus
+model: openrouter/deepseek/deepseek-v4.1-flash-1017
 ---
 
 Limits must be enforced in code and OS boundaries, never prompts. Do not edit files.
