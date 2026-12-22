@@ -43,6 +43,15 @@ def test_valid_file_loads_with_build_defaults(tmp_path: Path) -> None:
     assert settings.build.container_user == "1000:1000"
 
 
+def test_gradle_cache_dir_is_off_unless_configured(tmp_path: Path) -> None:
+    assert _settings(tmp_path).build.gradle_cache_dir is None
+
+
+def test_gradle_cache_dir_is_read_from_the_build_table(tmp_path: Path) -> None:
+    text = VALID.replace("[build]\n", '[build]\ngradle_cache_dir = "/var/lib/df/gradle"\n')
+    assert _settings(tmp_path, text).build.gradle_cache_dir == Path("/var/lib/df/gradle")
+
+
 def test_a_literal_token_is_refused_so_secrets_stay_out_of_the_file(tmp_path: Path) -> None:
     text = VALID.replace("env:DF_TOKEN_CLAUDE", "s3cret-token-value")
     with pytest.raises(ConfigInvalid) as caught:

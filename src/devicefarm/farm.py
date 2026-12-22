@@ -58,6 +58,7 @@ class BuildSettingsFile(BaseModel):
     pids: Annotated[int, Field(gt=0)] = 512
     gradle_network: str = "none"
     https_proxy: str | None = None
+    gradle_cache_dir: Path | None = None
 
 
 class FarmSettings(BaseModel):
@@ -167,6 +168,11 @@ async def open_mcp(
             limits=ContainerLimits(build.cpus, build.memory, build.pids),
             gradle_network=build.gradle_network,
             https_proxy=build.https_proxy,
+            gradle_cache_root=(
+                None
+                if build.gradle_cache_dir is None
+                else prepare_private_dir(build.gradle_cache_dir, euid)
+            ),
         ),
         installed_entry_points(),
     )
