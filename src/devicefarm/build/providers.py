@@ -62,6 +62,11 @@ class BuildSettings:
     `log_root` must not be inside a git worktree or inside each other. `gradle_network` is
     `none` unless the operator created an `--internal` Docker network fronted by an egress
     proxy (see `docker/gradle/README.md`); `enabled_plugins` names the entry points allowed to load.
+    `gradle_cache_root`, when set, is mounted read-write into every Gradle build as its
+    `GRADLE_USER_HOME`, so dependencies and the build cache survive between builds. Every
+    build that uses it can alter what later builds resolve, so it must not be shared
+    with repositories that are not mutually trusted. It must be private and disjoint from
+    the other roots.
     """
 
     worktree_root: Path
@@ -73,6 +78,7 @@ class BuildSettings:
     limits: ContainerLimits
     gradle_network: str = "none"
     https_proxy: str | None = None
+    gradle_cache_root: Path | None = None
     enabled_plugins: frozenset[str] = frozenset({"prebuilt", "android-native"})
 
     def __post_init__(self) -> None:
@@ -95,6 +101,12 @@ def _prepare(settings: BuildSettings) -> BuildSettings:
     ensure_disjoint(resolved.output_root, resolved.log_root)
     ensure_disjoint(resolved.worktree_root, resolved.log_root)
     ensure_disjoint(resolved.worktree_root, resolved.output_root)
+    if resolved.gradle_cache_root is not None:
+        cache = resolved.gradle_cache_root.resolve()
+        require_private_root(cache, uid)
+        for root in (resolved.worktree_root, resolved.output_root, resolved.log_root):
+            ensure_disjoint(cache, root)
+        resolved = replace(resolved, gradle_cache_root=cache)
     return resolved
 
 
@@ -286,6 +298,7 @@ class AndroidNativeProvider:
                 {"field": "output_dir"},
             )
         project = resolve_within(worktree / (request.project_file or "."), worktree, "project_file")
+        cache = self._settings.gradle_cache_root
         spec = ContainerSpec(
             name=f"devicefarm-build-{request.build_id}",
             build_id=request.build_id,
@@ -294,6 +307,7 @@ class AndroidNativeProvider:
             mounts=(
                 Mount(worktree, "/src", readonly=True),
                 Mount(output_dir, "/out", readonly=False),
+                *((Mount(cache, "/gradle-cache", readonly=False),) if cache else ()),
             ),
             user=self._settings.container_user,
             limits=self._settings.limits,

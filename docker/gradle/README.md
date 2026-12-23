@@ -28,6 +28,25 @@ egress allowlist once per host. The farm does not create any of this.
 build the farm runs `docker network inspect` and refuses a network whose `Internal`
 flag is not `true`.
 
+## Persistent Gradle cache (optional)
+
+Without a cache every build starts from an empty `GRADLE_USER_HOME` on tmpfs and
+downloads the Gradle distribution and all dependencies again, which is the usual cause of
+build timeouts. Set `gradle_cache_dir` in the `[build]` table to a directory owned by the
+farm user; it is mounted read-write at `/gradle-cache` and `build-apk` uses it as
+`GRADLE_USER_HOME` and enables Gradle's build cache (`--build-cache`).
+
+Trade-offs:
+
+- A build can write to the cache, so a hostile repository could poison dependencies or
+  build-cache entries that a later build reads. Use one farm (or one cache) per set of
+  mutually trusted repositories.
+- The directory must be writable by `container_user` (default `1000:1000`) while also
+  private to the farm user, so run the farm as that uid or chown accordingly.
+- Concurrent builds share the cache through Gradle's file locks. Not verified on
+  Docker Desktop bind mounts, where file locking can be unreliable.
+- The aapt2 verification container never mounts it.
+
 ## Status
 
 Not verified. The image was not built, `build-apk` was only syntax-checked, and neither

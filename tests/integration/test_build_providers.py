@@ -373,6 +373,52 @@ async def test_native_build_has_no_network_by_default(tmp_path: Path) -> None:
     assert "--network=none" in build
 
 
+async def test_native_build_mounts_the_gradle_cache_read_write(tmp_path: Path) -> None:
+    cache = tmp_path / "gradle-cache"
+    cache.mkdir(mode=0o700)
+    settings = settings_for(tmp_path, gradle_cache_root=cache)
+    await AndroidNativeProvider(settings).build(request_for(tmp_path))
+    log = [json.loads(c) for c in (tmp_path / "docker.log").read_text().splitlines()]
+    build = next(c for c in log if c[0] == "create" and "build-apk" in c)
+    assert f"--mount=type=bind,src={cache},dst=/gradle-cache" in build
+
+
+async def test_native_build_has_no_gradle_cache_mount_by_default(tmp_path: Path) -> None:
+    await AndroidNativeProvider(settings_for(tmp_path)).build(request_for(tmp_path))
+    log = [json.loads(c) for c in (tmp_path / "docker.log").read_text().splitlines()]
+    build = next(c for c in log if c[0] == "create" and "build-apk" in c)
+    assert not any("dst=/gradle-cache" in arg for arg in build)
+
+
+async def test_aapt2_container_never_sees_the_gradle_cache(tmp_path: Path) -> None:
+    cache = tmp_path / "gradle-cache"
+    cache.mkdir(mode=0o700)
+    await AndroidNativeProvider(settings_for(tmp_path, gradle_cache_root=cache)).build(
+        request_for(tmp_path)
+    )
+    log = [json.loads(c) for c in (tmp_path / "docker.log").read_text().splitlines()]
+    aapt = [c for c in log if c[0] == "create" and "aapt2" in c]
+    assert aapt
+    assert not any("gradle-cache" in arg for argv in aapt for arg in argv)
+
+
+@pytest.mark.parametrize("where", ["worktrees", "outputs", "logs"])
+def test_gradle_cache_inside_another_root_is_rejected(tmp_path: Path, where: str) -> None:
+    settings = settings_for(tmp_path)
+    cache = tmp_path / where / "cache"
+    cache.mkdir(mode=0o700)
+    with pytest.raises(ConfigInvalid):
+        AndroidNativeProvider(replace(settings, gradle_cache_root=cache))
+
+
+def test_gradle_cache_writable_by_others_is_rejected(tmp_path: Path) -> None:
+    cache = tmp_path / "gradle-cache"
+    cache.mkdir()
+    cache.chmod(0o777)
+    with pytest.raises(ConfigInvalid):
+        AndroidNativeProvider(settings_for(tmp_path, gradle_cache_root=cache))
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [

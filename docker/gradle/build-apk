@@ -12,7 +12,12 @@ esac
 cp -a /src/. /work/
 cd "/work${project_dir#/src}"
 
+# /gradle-cache is a persistent mount when the operator configured one; without it
+# every build downloads its dependencies again into tmpfs.
 export HOME=/tmp/home GRADLE_USER_HOME=/tmp/gradle-home
+if [ -d /gradle-cache ]; then
+  GRADLE_USER_HOME=/gradle-cache
+fi
 mkdir -p "$HOME"
 if [ -n "${HTTPS_PROXY:-}" ]; then
   # The farm only passes http(s)://host:port, so the port is always present.
@@ -22,7 +27,7 @@ if [ -n "${HTTPS_PROXY:-}" ]; then
   GRADLE_OPTS="-Dhttp.proxyHost=$host -Dhttp.proxyPort=$port -Dhttps.proxyHost=$host -Dhttps.proxyPort=$port"
   export GRADLE_OPTS
 fi
-./gradlew --no-daemon --console=plain assembleDebug
+./gradlew --no-daemon --build-cache --console=plain assembleDebug
 
 apk="$(find . -path '*/build/outputs/apk/debug/*.apk' -type f | head -n 1)"
 [ -n "$apk" ] || { echo "assembleDebug produced no debug APK" >&2; exit 1; }
