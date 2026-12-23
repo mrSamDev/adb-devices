@@ -62,10 +62,23 @@ outside the repo and fill it in, then export `DEVICEFARM_CONFIG` (its path) and
 root [.mcp.json](.mcp.json) starts `devicefarm mcp --config $DEVICEFARM_CONFIG` over stdio.
 The process runs discovery, the lease-expiry sweep and the build workers beside the tools.
 
-Not wired yet: the REST server has no entry point (only `create_app`), and `app.build` needs the
-Gradle image pinned by digest, which in turn needs a registry (see
-[docker/gradle/README.md](docker/gradle/README.md)). The phone must be awake and unlocked;
-nothing in the farm wakes or unlocks it. [docs/HANDOFF.md](docs/HANDOFF.md) tracks the rest.
+To run one process that serves both the REST API and the MCP tools over HTTP, use the same
+config and tokens:
+
+```bash
+uv run devicefarm serve --config "$DEVICEFARM_CONFIG" [--host 127.0.0.1] [--port 8000]
+```
+
+REST is at `/` and the MCP endpoint (streamable HTTP) at `/mcp`. Both share one database,
+discovery loop, set of build workers and set of device locks, so a phone reserved through one
+is reserved for the other. Every request needs `Authorization: Bearer <token>`; `/mcp` accepts
+only the token of the configured `caller`, REST accepts any configured caller's token. The
+server binds loopback only and speaks plain HTTP; put a TLS proxy in front for remote access.
+Do not run `serve` and `mcp` against the same `data_dir` at once.
+
+Not wired yet: `app.build` with `android-native` needs the Gradle image pinned by digest, which
+in turn needs a registry (see [docker/gradle/README.md](docker/gradle/README.md)). The phone
+must be awake and unlocked; nothing in the farm wakes or unlocks it. [docs/HANDOFF.md](docs/HANDOFF.md) tracks the rest.
 
 ## Tests
 

@@ -35,9 +35,11 @@ from devicefarm.scheduling.service import LeaseService, SchedulerSettings
 from devicefarm.security.auth import BearerAuthenticator
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping
+    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+    from contextlib import AbstractAsyncContextManager
 
     import aiosqlite
+    from starlette.routing import BaseRoute
 
     from devicefarm.contracts.protocols import AdbClient, BuildProvider, Clock
     from devicefarm.contracts.states import Framework
@@ -99,13 +101,21 @@ class FarmCore:
     locks: DeviceLocks
 
 
+type AppExtension = Callable[[FarmCore], AbstractAsyncContextManager[Sequence[BaseRoute]]]
+
+
 def create_app(
     config: ServerConfig,
     adb: AdbClient,
     clock: Clock,
     providers: Mapping[Framework, BuildProvider],
+    extension: AppExtension | None = None,
 ) -> FastAPI:
     """Build the app; the database, workers and API routes come up with its lifespan.
+
+    `extension` runs once the core is built and the build workers run, and returns routes
+    served beside the API on the same core. They are matched before the API, which answers
+    every path, and they carry their own authentication. It stays open until shutdown.
 
     Raises:
         ConfigInvalid: No tokens, or a caller name or token the authenticator rejects.
@@ -127,10 +137,11 @@ def create_app(
             services, runner, discovery = core.services, core.runner, core.discovery
             await stack.enter_async_context(runner.running())
             app.state.services = services
+            extra = await stack.enter_async_context(extension(core)) if extension else ()
             mount = Mount("/", app=create_api(services))
-            app.router.routes.append(mount)
+            app.router.routes.extend([*extra, mount])
             # Registered after the runner and connections, so it runs before they close.
-            stack.callback(_unmount, app, mount)
+            stack.callback(_unmount, app, [*extra, mount])
             async with maintenance(config, services, discovery) as stop:
                 yield
                 stop.set()
@@ -142,8 +153,9 @@ def create_app(
     )
 
 
-def _unmount(app: FastAPI, mount: Mount) -> None:
-    app.router.routes.remove(mount)
+def _unmount(app: FastAPI, routes: Sequence[BaseRoute]) -> None:
+    for route in routes:
+        app.router.routes.remove(route)
     del app.state.services
 
 
