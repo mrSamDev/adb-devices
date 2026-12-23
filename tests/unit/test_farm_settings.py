@@ -6,6 +6,7 @@ import pytest
 
 from devicefarm.contracts.errors import ConfigInvalid
 from devicefarm.farm import FarmSettings, load_farm_settings, resolve_tokens
+from devicefarm.serve import require_loopback
 
 pytestmark = pytest.mark.unit
 
@@ -98,3 +99,15 @@ def test_caller_without_a_token_entry_is_refused(tmp_path: Path) -> None:
     with pytest.raises(ConfigInvalid) as caught:
         resolve_tokens(settings, {"DF_TOKEN_CLAUDE": "abc"})
     assert caught.value.details == {"caller": "other"}
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1", "localhost"])
+def test_loopback_hosts_are_accepted(host: str) -> None:
+    require_loopback(host)
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "192.168.1.20", "::", "farm.example.com", ""])  # noqa: S104  # refused values under test
+def test_any_other_host_is_refused_with_the_host_in_the_message(host: str) -> None:
+    with pytest.raises(ConfigInvalid) as caught:
+        require_loopback(host)
+    assert caught.value.details["host"] == host

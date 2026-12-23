@@ -38,3 +38,29 @@ def test_the_mcp_command_requires_a_config_path() -> None:
     with pytest.raises(SystemExit) as caught:
         entry.main(["mcp"])
     assert caught.value.code == 2
+
+
+def test_the_serve_command_requires_a_config_path() -> None:
+    with pytest.raises(SystemExit) as caught:
+        entry.main(["serve"])
+    assert caught.value.code == 2
+
+
+def test_serve_refuses_a_public_address_before_reading_the_config(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    status = entry.main(["serve", "--config", str(tmp_path / "absent.toml"), "--host", "0.0.0.0"])  # noqa: S104  # the refused value under test
+
+    captured = capsys.readouterr()
+    assert status == 2
+    assert "0.0.0.0" in captured.err  # noqa: S104  # asserting the refused value
+    assert "cannot read" not in captured.err
+
+
+def test_a_missing_config_file_for_serve_exits_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    status = entry.main(["serve", "--config", str(tmp_path / "absent.toml")])
+
+    assert status == 2
+    assert "cannot read" in capsys.readouterr().err
