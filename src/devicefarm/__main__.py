@@ -1,4 +1,4 @@
-"""Command line entry: `python -m devicefarm mcp --config farm.toml`."""
+"""Command line entry: `python -m devicefarm mcp|serve --config farm.toml`."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import structlog
 
 from devicefarm.contracts.errors import ConfigInvalid, DeviceFarmError
 from devicefarm.farm import load_farm_settings, run_mcp
+from devicefarm.serve import require_loopback, run_http
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -35,6 +36,12 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     mcp = commands.add_parser("mcp", help="serve the MCP tools over stdio")
     mcp.add_argument("--config", type=Path, required=True, help="operator file (TOML)")
+    serve = commands.add_parser(
+        "serve", help="serve the REST API and the MCP tools over HTTP on loopback"
+    )
+    serve.add_argument("--config", type=Path, required=True, help="operator file (TOML)")
+    serve.add_argument("--host", default="127.0.0.1", help="loopback address to bind")
+    serve.add_argument("--port", type=int, default=8000, help="TCP port to bind")
     return parser
 
 
@@ -43,11 +50,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = _parser().parse_args(argv)
     configure_logging(sys.stderr)
     try:
+        if arguments.command == "serve":
+            require_loopback(arguments.host)
         settings = load_farm_settings(arguments.config)
         adb = shutil.which("adb")
         if adb is None:
             raise ConfigInvalid("adb is not on PATH; install platform-tools", {"tool": "adb"})
-        asyncio.run(run_mcp(settings, os.environ, Path(adb)))
+        if arguments.command == "serve":
+            asyncio.run(run_http(settings, os.environ, Path(adb), arguments.host, arguments.port))
+        else:
+            asyncio.run(run_mcp(settings, os.environ, Path(adb)))
     except DeviceFarmError as err:
         sys.stderr.write(f"devicefarm: {err}\n")
         return 2

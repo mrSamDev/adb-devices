@@ -39,7 +39,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from devicefarm.app import FarmCore
-    from devicefarm.contracts.protocols import AdbClient, Clock
+    from devicefarm.contracts.protocols import AdbClient, BuildProvider, Clock
+    from devicefarm.contracts.states import Framework
 
 _ENV_REF_PREFIX = "env:"
 
@@ -140,24 +141,12 @@ def builds_root(data_dir: Path) -> Path:
     return data_dir.resolve() / "builds"
 
 
-async def open_mcp(
-    stack: AsyncExitStack,
-    settings: FarmSettings,
-    environ: Mapping[str, str],
-    adb: AdbClient,
-    clock: Clock,
-) -> McpFarm:
-    """Build every service the MCP tools use; connections close with `stack`.
-
-    `adb` must install only from `builds_root(settings.data_dir)`.
-    """
-    tokens = resolve_tokens(settings, environ)
-    config = ServerConfig(tokens=tokens, data_dir=settings.data_dir)
-    adapter = AndroidNativeAdapter.from_repo_config(await load_repo_config(settings.repo_config))
-    euid = os.geteuid()
-    data_dir = prepare_data_dir(config.data_dir, euid)
+def build_providers(
+    settings: FarmSettings, data_dir: Path, euid: int
+) -> Mapping[Framework, BuildProvider]:
+    """Discover the enabled build providers with their private output and log roots."""
     build = settings.build
-    providers = discover_providers(
+    return discover_providers(
         BuildSettings(
             worktree_root=build.worktree_root,
             output_root=prepare_private_dir(data_dir / "outputs", euid),
@@ -176,13 +165,25 @@ async def open_mcp(
         ),
         installed_entry_points(),
     )
-    wiring = Wiring(
-        adb, clock, providers, BearerAuthenticator(dict(tokens)), frozenset(tokens), euid
+
+
+def adb_client(
+    settings: FarmSettings, environ: Mapping[str, str], adb_path: Path
+) -> SubprocessAdbClient:
+    """The ADB client for a farm process; it installs only from `builds_root`."""
+    return SubprocessAdbClient(
+        SubprocessRunner(adb_path, {"PATH": environ.get("PATH", ""), "HOME": environ["HOME"]}),
+        builds_root(settings.data_dir),
     )
-    core = await build_core(stack, config, wiring)
+
+
+def mcp_services(
+    core: FarmCore, adb: AdbClient, clock: Clock, adapter: AndroidNativeAdapter
+) -> McpServices:
+    """Wire the MCP tools' backends onto the core that REST shares."""
     inspector = UiAutomatorInspector(adb, clock)
     api = core.services
-    services = McpServices(
+    return McpServices(
         leases=api.leases,
         registry=api.registry,
         runner=api.runner,
@@ -201,6 +202,30 @@ async def open_mcp(
         records=core.records,
         locks=core.locks,
     )
+
+
+async def open_mcp(
+    stack: AsyncExitStack,
+    settings: FarmSettings,
+    environ: Mapping[str, str],
+    adb: AdbClient,
+    clock: Clock,
+) -> McpFarm:
+    """Build every service the MCP tools use; connections close with `stack`.
+
+    `adb` must install only from `builds_root(settings.data_dir)`.
+    """
+    tokens = resolve_tokens(settings, environ)
+    config = ServerConfig(tokens=tokens, data_dir=settings.data_dir)
+    adapter = AndroidNativeAdapter.from_repo_config(await load_repo_config(settings.repo_config))
+    euid = os.geteuid()
+    data_dir = prepare_data_dir(config.data_dir, euid)
+    providers = build_providers(settings, data_dir, euid)
+    wiring = Wiring(
+        adb, clock, providers, BearerAuthenticator(dict(tokens)), frozenset(tokens), euid
+    )
+    core = await build_core(stack, config, wiring)
+    services = mcp_services(core, adb, clock, adapter)
     return McpFarm(services, core, config, frozenset(tokens))
 
 
@@ -210,10 +235,7 @@ async def run_mcp(settings: FarmSettings, environ: Mapping[str, str], adb_path: 
     Starts the build workers, the discovery loop and the lease-expiry sweep alongside, and
     restores any display override a crashed run left on a phone before the first reservation.
     """
-    adb = SubprocessAdbClient(
-        SubprocessRunner(adb_path, {"PATH": environ.get("PATH", ""), "HOME": environ["HOME"]}),
-        builds_root(settings.data_dir),
-    )
+    adb = adb_client(settings, environ, adb_path)
     async with AsyncExitStack() as stack:
         farm = await open_mcp(stack, settings, environ, adb, SystemClock())
         await restore_display_on_start(farm.core.display)
