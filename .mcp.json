@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "devicefarm": {
+      "command": "uv",
+      "args": ["run", "--project", ".", "devicefarm", "mcp", "--config", "${DEVICEFARM_CONFIG}"],
+      "env": {
+        "DF_TOKEN_CLAUDE_CODE": "${DF_TOKEN_CLAUDE_CODE}"
+      }
+    }
+  }
+}

@@ -47,6 +47,14 @@ with an example is in [docs/PLAN.md](docs/PLAN.md).
 
 Build providers registered today are `prebuilt` and `android-native`. MAUI, React Native
 and Flutter are in the plan, not in the code.
+A MAUI (or any other) app that is already built can be tried through the `prebuilt` provider:
+point `build.project_file` at the APK and describe the app as `android-native`.
+
+Gradle builds start cold in a fresh container, which is the usual cause of build timeouts. Set
+`gradle_cache_dir` in the farm file's `[build]` table to keep dependencies and the build cache
+between builds; read the trade-offs in [docker/gradle/README.md](docker/gradle/README.md)
+first, because one build can then affect the next.
+
 
 ## Getting it running
 
@@ -56,10 +64,36 @@ uv run pre-commit install --install-hooks
 tools/new_wp_worktree.sh 03     # worktree + branch for a work package
 ```
 
-Here's the honest part: the pieces exist and are tested, the app factory, the MCP server
-builder, the schedulers, the stores, but nothing wires them into a started process yet, so
-there's no `uvicorn` line to copy. Until that lands the farm runs under its tests.
-[docs/HANDOFF.md](docs/HANDOFF.md) tracks it.
+To serve the MCP tools to Claude Code, copy [docs/farm.example.toml](docs/farm.example.toml)
+outside the repo and fill it in, then export `DEVICEFARM_CONFIG` (its path) and
+`DF_TOKEN_CLAUDE_CODE` (any long random string) before opening the repo in Claude Code. The
+root [.mcp.json](.mcp.json) starts `devicefarm mcp --config $DEVICEFARM_CONFIG` over stdio.
+The process runs discovery, the lease-expiry sweep and the build workers beside the tools.
+
+To run one process that serves both the REST API and the MCP tools over HTTP, use the same
+config and tokens:
+
+```bash
+uv run devicefarm serve --config "$DEVICEFARM_CONFIG" [--host 127.0.0.1] [--port 8000]
+```
+
+REST is at `/` and the MCP endpoint (streamable HTTP) at `/mcp`. Both share one database,
+discovery loop, set of build workers and set of device locks, so a phone reserved through one
+is reserved for the other. Every request needs `Authorization: Bearer <token>`; `/mcp` accepts
+only the token of the configured `caller`, REST accepts any configured caller's token. The
+server binds loopback only and speaks plain HTTP; put a TLS proxy in front for remote access.
+Do not run `serve` and `mcp` against the same `data_dir` at once.
+
+To point Claude Code at the HTTP endpoint instead of the stdio child, use an HTTP entry in
+`.mcp.json` with the caller's token in the `Authorization` header, for example
+`{"type": "http", "url": "http://127.0.0.1:8000/mcp", "headers": {"Authorization":
+"Bearer ${DF_TOKEN_CLAUDE_CODE}"}}`. That entry has not been tried with Claude Code; the
+endpoint itself is exercised by `tests/integration/test_farm.py` and a smoke run against a
+real phone.
+
+Not wired yet: `app.build` with `android-native` needs the Gradle image pinned by digest, which
+in turn needs a registry (see [docker/gradle/README.md](docker/gradle/README.md)). The phone
+must be awake and unlocked; nothing in the farm wakes or unlocks it. [docs/HANDOFF.md](docs/HANDOFF.md) tracks the rest.
 
 ## Tests
 

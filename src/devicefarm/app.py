@@ -19,6 +19,7 @@ from starlette.routing import Mount
 from devicefarm.api.app import ApiServices, create_api
 from devicefarm.api.audit import AuditLog
 from devicefarm.artifacts.store import SqliteArtifactStore, enclosing_worktree
+from devicefarm.automation.display import DisplayGuard
 from devicefarm.build.paths import require_private_root
 from devicefarm.build.store import BuildStore
 from devicefarm.contracts.errors import ConfigInvalid
@@ -28,13 +29,17 @@ from devicefarm.discovery.registry import DeviceRegistry
 from devicefarm.discovery.service import DiscoveryService
 from devicefarm.jobs.runner import JobRunner, RunnerSettings
 from devicefarm.jobs.store import JobStore
+from devicefarm.mcp.cleanup import clear_app_state_hook, restore_display_hook
+from devicefarm.mcp.services import DeviceLocks, PhoneRecords
 from devicefarm.scheduling.service import LeaseService, SchedulerSettings
 from devicefarm.security.auth import BearerAuthenticator
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping
+    from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+    from contextlib import AbstractAsyncContextManager
 
     import aiosqlite
+    from starlette.routing import BaseRoute
 
     from devicefarm.contracts.protocols import AdbClient, BuildProvider, Clock
     from devicefarm.contracts.states import Framework
@@ -69,8 +74,8 @@ class ServerConfig(BaseModel):
 
 
 @dataclass(frozen=True, slots=True)
-class _Wiring:
-    """What `create_app` was given, with the token snapshot both consumers share."""
+class Wiring:
+    """What a farm process was given, with the token snapshot both consumers share."""
 
     adb: AdbClient
     clock: Clock
@@ -80,19 +85,43 @@ class _Wiring:
     euid: int
 
 
+@dataclass(frozen=True, slots=True)
+class FarmCore:
+    """The services every front end (REST, MCP) shares, built once per process.
+
+    `records` and `locks` are the objects the lease cleanup hooks were built with; the MCP
+    tools must be handed the same ones.
+    """
+
+    services: ApiServices
+    runner: JobRunner
+    discovery: DiscoveryService
+    display: DisplayGuard
+    records: PhoneRecords
+    locks: DeviceLocks
+
+
+type AppExtension = Callable[[FarmCore], AbstractAsyncContextManager[Sequence[BaseRoute]]]
+
+
 def create_app(
     config: ServerConfig,
     adb: AdbClient,
     clock: Clock,
     providers: Mapping[Framework, BuildProvider],
+    extension: AppExtension | None = None,
 ) -> FastAPI:
     """Build the app; the database, workers and API routes come up with its lifespan.
+
+    `extension` runs once the core is built and the build workers run, and returns routes
+    served beside the API on the same core. They are matched before the API, which answers
+    every path, and they carry their own authentication. It stays open until shutdown.
 
     Raises:
         ConfigInvalid: No tokens, or a caller name or token the authenticator rejects.
     """
     tokens = dict(config.tokens)
-    wiring = _Wiring(
+    wiring = Wiring(
         adb,
         clock,
         providers,
@@ -104,14 +133,16 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async with AsyncExitStack() as stack:
-            services, runner, discovery = await _build_services(stack, config, wiring)
+            core = await build_core(stack, config, wiring)
+            services, runner, discovery = core.services, core.runner, core.discovery
             await stack.enter_async_context(runner.running())
             app.state.services = services
+            extra = await stack.enter_async_context(extension(core)) if extension else ()
             mount = Mount("/", app=create_api(services))
-            app.router.routes.append(mount)
+            app.router.routes.extend([*extra, mount])
             # Registered after the runner and connections, so it runs before they close.
-            stack.callback(_unmount, app, mount)
-            async with _maintenance(config, services, discovery) as stop:
+            stack.callback(_unmount, app, [*extra, mount])
+            async with maintenance(config, services, discovery) as stop:
                 yield
                 stop.set()
 
@@ -122,13 +153,14 @@ def create_app(
     )
 
 
-def _unmount(app: FastAPI, mount: Mount) -> None:
-    app.router.routes.remove(mount)
+def _unmount(app: FastAPI, routes: Sequence[BaseRoute]) -> None:
+    for route in routes:
+        app.router.routes.remove(route)
     del app.state.services
 
 
 @asynccontextmanager
-async def _maintenance(
+async def maintenance(
     config: ServerConfig, services: ApiServices, discovery: DiscoveryService
 ) -> AsyncIterator[asyncio.Event]:
     """Run the discovery and expiry-sweep loops for the duration of the block.
@@ -152,14 +184,13 @@ async def _maintenance(
             stop.set()
 
 
-async def _build_services(
-    stack: AsyncExitStack,
-    config: ServerConfig,
-    wiring: _Wiring,
-) -> tuple[ApiServices, JobRunner, DiscoveryService]:
+async def build_core(stack: AsyncExitStack, config: ServerConfig, wiring: Wiring) -> FarmCore:
+    """Open the database and build the services; connections close with `stack`."""
     adb, clock, providers = wiring.adb, wiring.clock, wiring.providers
-    data_dir = _prepare_data_dir(config.data_dir, wiring.euid)
-    output_root = _prepare_output_root(data_dir / "outputs", wiring.euid)
+    data_dir = prepare_data_dir(config.data_dir, wiring.euid)
+    output_root = prepare_private_dir(data_dir / "outputs", wiring.euid)
+    display = DisplayGuard(adb, prepare_private_dir(data_dir / "display-journal", wiring.euid))
+    records, locks = PhoneRecords(), DeviceLocks()
     lease_conn, job_conn, audit_conn, read_conn, artifact_conn = [
         await _open(stack, data_dir / _DATABASE_FILE, wiring.euid) for _ in range(5)
     ]
@@ -186,7 +217,10 @@ async def _build_services(
             adb,
             clock,
             lambda: SessionId(f"sess-{uuid.uuid4().hex}"),
-            SchedulerSettings(timedelta(seconds=config.lease_ttl_seconds)),
+            SchedulerSettings(
+                timedelta(seconds=config.lease_ttl_seconds),
+                (restore_display_hook(display, locks), clear_app_state_hook(adb, records, locks)),
+            ),
         ),
         registry=DeviceRegistry(lease_conn, clock),
         runner=runner,
@@ -198,21 +232,28 @@ async def _build_services(
         sessions_conn=read_conn,
         adb=adb,
     )
-    return services, runner, DiscoveryService(adb, services.registry)
+    return FarmCore(
+        services, runner, DiscoveryService(adb, services.registry), display, records, locks
+    )
 
 
-def _prepare_output_root(output_root: Path, euid: int) -> Path:
-    if output_root.is_symlink():
+def prepare_private_dir(directory: Path, euid: int) -> Path:
+    """Create `directory` mode 0700 if missing and require it private to `euid`.
+
+    Raises:
+        ConfigInvalid: `directory` is a symlink, or is not owned by `euid` and private.
+    """
+    if directory.is_symlink():
         raise ConfigInvalid(
-            f"{output_root} is a symlink; remove it so build output stays inside data_dir",
-            {"path": str(output_root)},
+            f"{directory} is a symlink; remove it so it stays inside data_dir",
+            {"path": str(directory)},
         )
-    output_root.mkdir(mode=0o700, exist_ok=True)
-    require_private_root(output_root, euid)
-    return output_root
+    directory.mkdir(mode=0o700, exist_ok=True)
+    require_private_root(directory, euid)
+    return directory
 
 
-def _prepare_data_dir(configured: Path, euid: int) -> Path:
+def prepare_data_dir(configured: Path, euid: int) -> Path:
     """Resolve `configured`; refuse it unless it is private to the farm user and outside git.
 
     A path inside a worktree is refused before anything is created. A directory that already
