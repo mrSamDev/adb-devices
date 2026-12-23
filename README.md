@@ -47,6 +47,14 @@ with an example is in [docs/PLAN.md](docs/PLAN.md).
 
 Build providers registered today are `prebuilt` and `android-native`. MAUI, React Native
 and Flutter are in the plan, not in the code.
+A MAUI (or any other) app that is already built can be tried through the `prebuilt` provider:
+point `build.project_file` at the APK and describe the app as `android-native`.
+
+Gradle builds start cold in a fresh container, which is the usual cause of build timeouts. Set
+`gradle_cache_dir` in the farm file's `[build]` table to keep dependencies and the build cache
+between builds; read the trade-offs in [docker/gradle/README.md](docker/gradle/README.md)
+first, because one build can then affect the next.
+
 
 ## Getting it running
 
@@ -75,6 +83,13 @@ is reserved for the other. Every request needs `Authorization: Bearer <token>`; 
 only the token of the configured `caller`, REST accepts any configured caller's token. The
 server binds loopback only and speaks plain HTTP; put a TLS proxy in front for remote access.
 Do not run `serve` and `mcp` against the same `data_dir` at once.
+
+To point Claude Code at the HTTP endpoint instead of the stdio child, use an HTTP entry in
+`.mcp.json` with the caller's token in the `Authorization` header, for example
+`{"type": "http", "url": "http://127.0.0.1:8000/mcp", "headers": {"Authorization":
+"Bearer ${DF_TOKEN_CLAUDE_CODE}"}}`. That entry has not been tried with Claude Code; the
+endpoint itself is exercised by `tests/integration/test_farm.py` and a smoke run against a
+real phone.
 
 Not wired yet: `app.build` with `android-native` needs the Gradle image pinned by digest, which
 in turn needs a registry (see [docker/gradle/README.md](docker/gradle/README.md)). The phone
