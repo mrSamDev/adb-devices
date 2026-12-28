@@ -1,7 +1,8 @@
 """The only place a process is started.
 
 Every adb call is an argv list built from an allowlisted `AdbOperation`; nothing here
-accepts a shell string or an arbitrary adb subcommand.
+accepts a shell string or an arbitrary adb subcommand. `run_tool` is the shared process
+core; `ios/runner.py` reaches it with its own allowlist.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from typing import Final, Protocol
 import structlog
 
 from devicefarm.adb.parsers import ADB_SERIAL, sanitize_text
-from devicefarm.contracts.errors import AdbCommandFailed, AdbTimeout
+from devicefarm.contracts.errors import AdbCommandFailed, AdbTimeout, ErrorDetail
 from devicefarm.contracts.ids import AdbSerial
 
 _log = structlog.get_logger()
@@ -89,6 +90,19 @@ class CommandRunner(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class ToolInvocation:
+    """One host process: `argv` comes from an allowlist, `env` is the child's whole environment."""
+
+    label: str
+    argv: tuple[str, ...]
+    env: Mapping[str, str]
+    details: Mapping[str, ErrorDetail]
+    timeout_seconds: float
+    max_stdout_bytes: int = DEFAULT_MAX_STDOUT_BYTES
+    max_stderr_bytes: int = DEFAULT_MAX_STDERR_BYTES
+
+
 class _OutputTooLarge(Exception):  # noqa: N818  # internal signal, never leaves this module
     pass
 
@@ -119,39 +133,17 @@ class SubprocessRunner:
 
     async def run(self, command: AdbCommand) -> bytes:
         """Run `command` with its timeout; see `CommandRunner.run` for the errors."""
-        argv = self._argv(command)
-        details = {"operation": command.operation.value, "serial": command.serial}
-        try:
-            process = await asyncio.create_subprocess_exec(
-                *argv,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=PIPE,
-                stderr=PIPE,
-                start_new_session=True,
+        return await run_tool(
+            ToolInvocation(
+                label=f"adb {command.operation.value}",
+                argv=tuple(self._argv(command)),
                 env=self._env,
+                details={"operation": command.operation.value, "serial": command.serial},
+                timeout_seconds=command.timeout_seconds,
+                max_stdout_bytes=command.max_stdout_bytes or self._max_stdout_bytes,
+                max_stderr_bytes=self._max_stderr_bytes,
             )
-        except OSError as err:
-            raise AdbCommandFailed(
-                f"cannot start adb at {self._adb_path}: {err.strerror}; check the adb path",
-                details,
-            ) from err
-        try:
-            async with asyncio.timeout(command.timeout_seconds):
-                stdout, stderr = await self._collect(process, command, details)
-        except TimeoutError as err:
-            raise AdbTimeout(
-                f"adb {command.operation.value} timed out after {command.timeout_seconds}s",
-                details,
-            ) from err
-        finally:
-            await _kill_group(process)
-        if process.returncode != 0:
-            tail = sanitize_text(stderr.decode(errors="replace").strip(), _ERROR_STDERR_CHARS)
-            raise AdbCommandFailed(
-                f"adb {command.operation.value} exited {process.returncode}: {tail}",
-                {**details, "exit_code": process.returncode},
-            )
-        return stdout
+        )
 
     def _argv(self, command: AdbCommand) -> list[str]:
         if any("\x00" in item for item in (*command.args, command.serial or "")):
@@ -170,29 +162,64 @@ class SubprocessRunner:
             argv += ["-s", command.serial]
         return [*argv, command.operation.value, *command.args]
 
-    async def _collect(
-        self,
-        process: asyncio.subprocess.Process,
-        command: AdbCommand,
-        details: dict[str, str | None],
-    ) -> tuple[bytes, bytes]:
-        if process.stdout is None or process.stderr is None:
-            raise AdbCommandFailed("adb process has no output pipes", details)
-        bound = command.max_stdout_bytes or self._max_stdout_bytes
-        too_large = False
-        try:
-            async with asyncio.TaskGroup() as group:
-                out = group.create_task(_read_bounded(process.stdout, bound))
-                err = group.create_task(_read_truncated(process.stderr, self._max_stderr_bytes))
-        except* _OutputTooLarge:
-            too_large = True
-        if too_large:
-            raise AdbCommandFailed(
-                f"adb {command.operation.value} output exceeded {bound} bytes",
-                details,
-            )
-        await process.wait()
-        return out.result(), err.result()
+
+async def run_tool(tool: ToolInvocation) -> bytes:
+    """Run `tool` in its own process group and return its stdout.
+
+    Raises:
+        AdbCommandFailed: Non-zero exit, oversized output, or the tool could not start.
+        AdbTimeout: The tool exceeded its timeout and was killed.
+    """
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *tool.argv,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=PIPE,
+            stderr=PIPE,
+            start_new_session=True,
+            env=dict(tool.env),
+        )
+    except OSError as err:
+        raise AdbCommandFailed(
+            f"cannot start {tool.label} at {tool.argv[0]}: {err.strerror}; check the path",
+            tool.details,
+        ) from err
+    try:
+        async with asyncio.timeout(tool.timeout_seconds):
+            stdout, stderr = await _collect(process, tool)
+    except TimeoutError as err:
+        raise AdbTimeout(
+            f"{tool.label} timed out after {tool.timeout_seconds}s", tool.details
+        ) from err
+    finally:
+        await _kill_group(process)
+    if process.returncode != 0:
+        tail = sanitize_text(stderr.decode(errors="replace").strip(), _ERROR_STDERR_CHARS)
+        raise AdbCommandFailed(
+            f"{tool.label} exited {process.returncode}: {tail}",
+            {**tool.details, "exit_code": process.returncode},
+        )
+    return stdout
+
+
+async def _collect(
+    process: asyncio.subprocess.Process, tool: ToolInvocation
+) -> tuple[bytes, bytes]:
+    if process.stdout is None or process.stderr is None:
+        raise AdbCommandFailed(f"{tool.label} process has no output pipes", tool.details)
+    too_large = False
+    try:
+        async with asyncio.TaskGroup() as group:
+            out = group.create_task(_read_bounded(process.stdout, tool.max_stdout_bytes))
+            err = group.create_task(_read_truncated(process.stderr, tool.max_stderr_bytes))
+    except* _OutputTooLarge:
+        too_large = True
+    if too_large:
+        raise AdbCommandFailed(
+            f"{tool.label} output exceeded {tool.max_stdout_bytes} bytes", tool.details
+        )
+    await process.wait()
+    return out.result(), err.result()
 
 
 async def _read_bounded(stream: asyncio.StreamReader, limit: int) -> bytes:

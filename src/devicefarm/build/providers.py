@@ -1,4 +1,4 @@
-"""The `prebuilt` and `android-native` build providers.
+"""The `prebuilt` and `android-native` build providers, and what every provider shares.
 
 A build ID must be unique across builds; the farm enforces that upstream, and
 `BuildStore` refuses to overwrite a published ID. A failed native build leaves its
@@ -53,15 +53,27 @@ _TOOLCHAIN_KEY: Final = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,31}$")
 
 
 @dataclass(frozen=True, slots=True)
-class BuildSettings:
-    """Host configuration shared by every provider.
+class BuildRoots:
+    """The directories every provider is confined to.
 
     `worktree_root` and `output_root` are the only places a request may point at, and an
     output directory must be `output_root/<build_id>`. `log_root` holds build logs and
-    APK staging copies and is never mounted into a container. `output_root` and
-    `log_root` must not be inside a git worktree or inside each other. `gradle_network` is
-    `none` unless the operator created an `--internal` Docker network fronted by an egress
-    proxy (see `docker/gradle/README.md`); `enabled_plugins` names the entry points allowed to load.
+    staging copies and is never mounted into a container. `output_root` and `log_root`
+    must not be inside a git worktree or inside each other.
+    """
+
+    worktree_root: Path
+    output_root: Path
+    log_root: Path
+
+
+@dataclass(frozen=True, slots=True)
+class BuildSettings(BuildRoots):
+    """Host configuration shared by the providers that build or inspect in containers.
+
+    `gradle_network` is `none` unless the operator created an `--internal` Docker network
+    fronted by an egress proxy (see `docker/gradle/README.md`); `enabled_plugins` names the
+    entry points allowed to load.
     `gradle_cache_root`, when set, is mounted read-write into every Gradle build as its
     `GRADLE_USER_HOME`, so dependencies and the build cache survive between builds. Every
     build that uses it can alter what later builds resolve, so it must not be shared
@@ -69,9 +81,6 @@ class BuildSettings:
     the other roots.
     """
 
-    worktree_root: Path
-    output_root: Path
-    log_root: Path
     docker_bin: str
     gradle_image: str
     container_user: str
@@ -87,13 +96,13 @@ class BuildSettings:
         validate_network(self.gradle_network)
 
 
-def _prepare(settings: BuildSettings) -> BuildSettings:
+def prepare_roots[R: BuildRoots](roots: R) -> R:
     """Resolve the roots once and require them to be private and disjoint."""
     resolved = replace(
-        settings,
-        worktree_root=settings.worktree_root.resolve(),
-        output_root=settings.output_root.resolve(),
-        log_root=settings.log_root.resolve(),
+        roots,
+        worktree_root=roots.worktree_root.resolve(),
+        output_root=roots.output_root.resolve(),
+        log_root=roots.log_root.resolve(),
     )
     uid = os.geteuid()
     for root in (resolved.worktree_root, resolved.output_root, resolved.log_root):
@@ -101,6 +110,13 @@ def _prepare(settings: BuildSettings) -> BuildSettings:
     ensure_disjoint(resolved.output_root, resolved.log_root)
     ensure_disjoint(resolved.worktree_root, resolved.log_root)
     ensure_disjoint(resolved.worktree_root, resolved.output_root)
+    return resolved
+
+
+def _prepare(settings: BuildSettings) -> BuildSettings:
+    """`prepare_roots`, plus the same requirements for the Gradle cache."""
+    resolved = prepare_roots(settings)
+    uid = os.geteuid()
     if resolved.gradle_cache_root is not None:
         cache = resolved.gradle_cache_root.resolve()
         require_private_root(cache, uid)
@@ -110,16 +126,21 @@ def _prepare(settings: BuildSettings) -> BuildSettings:
     return resolved
 
 
-def _confine(request: BuildRequest, settings: BuildSettings) -> tuple[Path, Path]:
+def confine(request: BuildRequest, roots: BuildRoots) -> tuple[Path, Path]:
+    """Return the request's resolved worktree and output directory.
+
+    Raises:
+        ConfigInvalid: The build ID is unsafe, or a path is missing or outside its root.
+    """
     validate_build_id(request.build_id)
-    worktree = resolve_within(request.worktree, settings.worktree_root, "worktree")
-    output_dir = resolve_within(request.output_dir, settings.output_root, "output_dir")
+    worktree = resolve_within(request.worktree, roots.worktree_root, "worktree")
+    output_dir = resolve_within(request.output_dir, roots.output_root, "output_dir")
     ensure_disjoint(worktree, output_dir)
     # Exactly one directory per build: a shared or nested output_dir would let one build
     # read or overwrite another build's files through the container mount.
-    if output_dir.parent != settings.output_root or output_dir.name != request.build_id:
+    if output_dir.parent != roots.output_root or output_dir.name != request.build_id:
         raise ConfigInvalid(
-            f"output_dir must be {settings.output_root / request.build_id}",
+            f"output_dir must be {roots.output_root / request.build_id}",
             {"field": "output_dir", "output_dir": str(output_dir)},
         )
     if not worktree.is_dir():
@@ -129,17 +150,17 @@ def _confine(request: BuildRequest, settings: BuildSettings) -> tuple[Path, Path
     return worktree, output_dir
 
 
-def _log_path(request: BuildRequest, settings: BuildSettings) -> Path:
-    return settings.log_root / f"{request.build_id}.log"
+def _log_path(request: BuildRequest, roots: BuildRoots) -> Path:
+    return roots.log_root / f"{request.build_id}.log"
 
 
-def _fresh_log_path(request: BuildRequest, settings: BuildSettings) -> Path:
+def fresh_log_path(request: BuildRequest, roots: BuildRoots) -> Path:
     """Return the log path with any stale file from an earlier attempt removed.
 
     `log_root` is never mounted, so a stale entry is ours; unlinking a symlink removes
     the link, not its target.
     """
-    log = _log_path(request, settings)
+    log = _log_path(request, roots)
     try:
         log.unlink(missing_ok=True)
     except (IsADirectoryError, PermissionError) as err:
@@ -147,6 +168,28 @@ def _fresh_log_path(request: BuildRequest, settings: BuildSettings) -> Path:
             f"log path {log} is a directory or not removable; remove it", {"path": str(log)}
         ) from err
     return log
+
+
+def named_source(request: BuildRequest, worktree: Path, what: str) -> Path:
+    """Return the worktree path `project_file` names, for providers that build nothing.
+
+    The path is returned unresolved so that the copy can refuse symlinks along it.
+
+    Raises:
+        ConfigInvalid: `project_file` is missing, not relative, or leaves the worktree.
+    """
+    if request.project_file is None:
+        raise ConfigInvalid(
+            f"this provider needs build.project_file pointing at {what}",
+            {"field": "project_file"},
+        )
+    relative = Path(request.project_file)
+    if ".." in relative.parts or relative.is_absolute():
+        raise ConfigInvalid(
+            "project_file must be a relative path without '..'", {"field": "project_file"}
+        )
+    resolve_within(worktree / relative, worktree, "project_file")
+    return worktree / relative
 
 
 async def _aapt2(
@@ -228,23 +271,12 @@ class PrebuiltProvider:
             BuildFailed: The file is not a valid APK, or is a symlink, FIFO or hardlink.
             BuildTimeout: Work exceeded `request.timeout_seconds`.
         """
-        worktree, output_dir = _confine(request, self._settings)
-        if request.project_file is None:
-            raise ConfigInvalid(
-                "the prebuilt provider needs build.project_file pointing at the APK",
-                {"field": "project_file"},
-            )
-        if ".." in Path(request.project_file).parts or Path(request.project_file).is_absolute():
-            raise ConfigInvalid(
-                "project_file must be a relative path without '..'", {"field": "project_file"}
-            )
-        resolve_within(worktree / request.project_file, worktree, "project_file")
+        worktree, output_dir = confine(request, self._settings)
+        source = named_source(request, worktree, "the APK")
         apk = output_dir / APK_NAME
-        log = _fresh_log_path(request, self._settings)
+        log = fresh_log_path(request, self._settings)
         copy = asyncio.create_task(
-            asyncio.to_thread(
-                copy_regular, worktree / request.project_file, apk, MAX_APK_BYTES, worktree
-            )
+            asyncio.to_thread(copy_regular, source, apk, MAX_APK_BYTES, worktree)
         )
         try:
             async with asyncio.timeout(request.timeout_seconds):
@@ -289,7 +321,7 @@ class AndroidNativeProvider:
             BuildFailed: Gradle failed or produced no valid APK.
             BuildTimeout: The container exceeded `request.timeout_seconds` and was killed.
         """
-        worktree, output_dir = _confine(request, self._settings)
+        worktree, output_dir = confine(request, self._settings)
         if self._settings.gradle_network != "none":
             await require_internal_network(self._settings.docker_bin, self._settings.gradle_network)
         if await asyncio.to_thread(lambda: any(output_dir.iterdir())):
@@ -316,7 +348,7 @@ class AndroidNativeProvider:
             https_proxy=self._settings.https_proxy,
         )
         run = await run_container(self._settings.docker_bin, spec)
-        log = _fresh_log_path(request, self._settings)
+        log = fresh_log_path(request, self._settings)
         await asyncio.to_thread(create_exclusive, log, run.output)
         if run.returncode != 0:
             raise BuildFailed(

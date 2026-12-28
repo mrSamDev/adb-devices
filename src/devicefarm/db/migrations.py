@@ -134,4 +134,36 @@ ALTER TABLE jobs ADD COLUMN payload_json TEXT;
 CREATE INDEX jobs_by_owner ON jobs (owner, created_at);
 """
 
-MIGRATIONS: Final[tuple[str, ...]] = (V1_INITIAL, V2_UNIQUE_ADB_SERIAL, V3_JOB_OWNER_AND_PAYLOAD)
+# SQLite cannot alter a CHECK, so `builds` is rebuilt. `artifacts` references it and foreign
+# keys cannot be switched off inside a transaction: deferring them lets the drop orphan the
+# artifacts until the rows are back, and COMMIT still verifies every reference. The new table
+# must be created under the name `builds`; renaming another one into place does not clear the
+# deferred violations.
+V4_IOS_SIMULATOR_BUILDS: Final = """
+PRAGMA defer_foreign_keys = ON;
+CREATE TEMP TABLE builds_v3 AS SELECT * FROM builds;
+DROP TABLE builds;
+CREATE TABLE builds (
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL UNIQUE REFERENCES jobs (id),
+    framework TEXT NOT NULL
+        CHECK (framework IN
+            ('maui', 'android-native', 'react-native', 'flutter', 'prebuilt', 'ios-simulator')),
+    commit_sha TEXT NOT NULL,
+    worktree TEXT NOT NULL,
+    package_id TEXT,
+    apk_path TEXT,
+    apk_sha256 TEXT,
+    manifest_json TEXT,
+    created_at TEXT NOT NULL
+);
+INSERT INTO builds SELECT * FROM builds_v3;
+DROP TABLE builds_v3;
+"""
+
+MIGRATIONS: Final[tuple[str, ...]] = (
+    V1_INITIAL,
+    V2_UNIQUE_ADB_SERIAL,
+    V3_JOB_OWNER_AND_PAYLOAD,
+    V4_IOS_SIMULATOR_BUILDS,
+)

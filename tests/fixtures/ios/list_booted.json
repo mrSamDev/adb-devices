@@ -1,0 +1,24 @@
+{
+  "devices" : {
+    "com.apple.CoreSimulator.SimRuntime.iOS-18-1" : [
+      {
+        "lastBootedAt" : "2026-12-28T13:01:06Z",
+        "dataPath" : "\/Users\/farm\/Library\/Developer\/CoreSimulator\/Devices\/00000000-0000-4000-8000-000000000001\/data",
+        "dataPathSize" : 919486464,
+        "logPath" : "\/Users\/farm\/Library\/Logs\/CoreSimulator\/00000000-0000-4000-8000-000000000001",
+        "udid" : "00000000-0000-4000-8000-000000000001",
+        "isAvailable" : true,
+        "logPathSize" : 69632,
+        "deviceTypeIdentifier" : "com.apple.CoreSimulator.SimDeviceType.iPhone-16",
+        "state" : "Booted",
+        "name" : "QA phone"
+      }
+    ],
+    "com.apple.CoreSimulator.SimRuntime.iOS-18-3" : [
+
+    ],
+    "com.apple.CoreSimulator.SimRuntime.iOS-15-0" : [
+
+    ]
+  }
+}

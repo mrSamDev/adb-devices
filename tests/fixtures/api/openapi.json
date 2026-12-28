@@ -478,7 +478,8 @@
           "android-native",
           "react-native",
           "flutter",
-          "prebuilt"
+          "prebuilt",
+          "ios-simulator"
         ],
         "title": "Framework",
         "type": "string"

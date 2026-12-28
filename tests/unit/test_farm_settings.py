@@ -1,11 +1,21 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
 
+from devicefarm.adb.client import SubprocessAdbClient
 from devicefarm.contracts.errors import ConfigInvalid
-from devicefarm.farm import FarmSettings, load_farm_settings, resolve_tokens
+from devicefarm.contracts.states import Framework
+from devicefarm.farm import (
+    FarmSettings,
+    build_providers,
+    device_client,
+    load_farm_settings,
+    resolve_tokens,
+)
+from devicefarm.ios.client import SimulatorClient
 from devicefarm.serve import require_loopback
 
 pytestmark = pytest.mark.unit
@@ -111,3 +121,72 @@ def test_any_other_host_is_refused_with_the_host_in_the_message(host: str) -> No
     with pytest.raises(ConfigInvalid) as caught:
         require_loopback(host)
     assert caught.value.details["host"] == host
+
+
+def _repo(tmp_path: Path, framework: str) -> FarmSettings:
+    repo = tmp_path / "devicefarm.yaml"
+    repo.write_text(
+        f"app:\n  framework: {framework}\n  package_id: com.example.app\n"
+        f"build:\n  provider: {framework}\n  timeout_seconds: 60\n"
+    )
+    return _settings(tmp_path, VALID.replace("/srv/app/devicefarm.yaml", str(repo)))
+
+
+def _environ(tmp_path: Path, *tools: str) -> dict[str, str]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for tool in tools:
+        (bin_dir / tool).write_text("")
+        (bin_dir / tool).chmod(0o700)
+    return {"PATH": str(bin_dir), "HOME": str(tmp_path)}
+
+
+@pytest.mark.parametrize(
+    ("framework", "tools", "client_type"),
+    [
+        ("android-native", ("adb",), SubprocessAdbClient),
+        ("ios-simulator", ("xcrun",), SimulatorClient),
+        ("ios-simulator", ("xcrun", "axe"), SimulatorClient),
+    ],
+)
+async def test_the_client_follows_the_framework_and_needs_only_its_own_tools(
+    tmp_path: Path, framework: str, tools: tuple[str, ...], client_type: type
+) -> None:
+    client = await device_client(_repo(tmp_path, framework), _environ(tmp_path, *tools))
+    assert type(client) is client_type
+
+
+@pytest.mark.parametrize(
+    ("framework", "installed", "missing"),
+    [("android-native", "xcrun", "adb"), ("ios-simulator", "adb", "xcrun")],
+)
+async def test_a_missing_platform_tool_is_named(
+    tmp_path: Path, framework: str, installed: str, missing: str
+) -> None:
+    with pytest.raises(ConfigInvalid) as caught:
+        await device_client(_repo(tmp_path, framework), _environ(tmp_path, installed))
+    assert caught.value.details == {"tool": missing}
+
+
+def _rooted(tmp_path: Path) -> FarmSettings:
+    worktrees = tmp_path / "worktrees"
+    worktrees.mkdir(mode=0o700)
+    text = VALID.replace("/srv/worktrees", str(worktrees))
+    return _settings(tmp_path, text.split("gradle_image")[0])
+
+
+def test_ios_builds_need_no_gradle_image(tmp_path: Path) -> None:
+    root = Path(os.path.realpath(tmp_path))
+    data_dir = root / "data"
+    data_dir.mkdir(mode=0o700)
+    providers = build_providers(_rooted(root), Framework.IOS_SIMULATOR, data_dir, os.geteuid())
+    assert list(providers) == [Framework.IOS_SIMULATOR]
+
+
+def test_android_builds_still_require_a_gradle_image(tmp_path: Path) -> None:
+    root = Path(os.path.realpath(tmp_path))
+    data_dir = root / "data"
+    data_dir.mkdir(mode=0o700)
+    with pytest.raises(ConfigInvalid) as caught:
+        build_providers(_rooted(root), Framework.ANDROID_NATIVE, data_dir, os.geteuid())
+    assert caught.value.details == {"field": "build.gradle_image"}

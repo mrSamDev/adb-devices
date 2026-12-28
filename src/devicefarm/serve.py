@@ -11,15 +11,15 @@ import uvicorn
 from starlette.datastructures import Headers
 from starlette.routing import Route
 
-from devicefarm.adapters.android_native import AndroidNativeAdapter
 from devicefarm.api.errors import error_response
 from devicefarm.app import ServerConfig, create_app, prepare_data_dir
 from devicefarm.clock import SystemClock
 from devicefarm.config import load_repo_config
 from devicefarm.contracts.errors import ConfigInvalid
 from devicefarm.farm import (
-    adb_client,
+    app_adapter,
     build_providers,
+    device_client,
     mcp_services,
     resolve_tokens,
 )
@@ -27,7 +27,6 @@ from devicefarm.mcp.server import create_mcp_server, restore_display_on_start
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
-    from pathlib import Path
 
     from fastapi import FastAPI
     from starlette.routing import BaseRoute
@@ -109,9 +108,10 @@ async def open_http_app(
     """
     tokens = resolve_tokens(settings, environ)
     config = ServerConfig(tokens=tokens, data_dir=settings.data_dir)
-    adapter = AndroidNativeAdapter.from_repo_config(await load_repo_config(settings.repo_config))
+    adapter = app_adapter(await load_repo_config(settings.repo_config))
     euid = os.geteuid()
-    providers = build_providers(settings, prepare_data_dir(config.data_dir, euid), euid)
+    data_dir = prepare_data_dir(config.data_dir, euid)
+    providers = build_providers(settings, adapter.framework, data_dir, euid)
 
     @asynccontextmanager
     async def mcp_routes(core: FarmCore) -> AsyncIterator[list[BaseRoute]]:
@@ -130,7 +130,7 @@ async def open_http_app(
 
 
 async def run_http(
-    settings: FarmSettings, environ: Mapping[str, str], adb_path: Path, host: str, port: int
+    settings: FarmSettings, environ: Mapping[str, str], host: str, port: int
 ) -> None:
     """Serve REST and MCP on `host:port` until the process is stopped.
 
@@ -138,8 +138,7 @@ async def run_http(
         ConfigInvalid: `host` is not loopback, or the settings are unsafe.
     """
     require_loopback(host)
-    app = await open_http_app(
-        settings, environ, adb_client(settings, environ, adb_path), SystemClock(), host
-    )
+    adb = await device_client(settings, environ)
+    app = await open_http_app(settings, environ, adb, SystemClock(), host)
     # log_config=None keeps uvicorn on the logging set up by the entry point.
     await uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_config=None)).serve()

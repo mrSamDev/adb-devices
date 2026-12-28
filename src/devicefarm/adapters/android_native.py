@@ -16,6 +16,21 @@ if TYPE_CHECKING:
 _CRASH_PATTERNS: Final = (r"E AndroidRuntime: FATAL EXCEPTION",)
 
 
+def fill_route(route_url: str | None, route: str) -> str:
+    """Put `route` into the `{route}` placeholder, literally.
+
+    Raises:
+        ConfigInvalid: `route_url` is `None` because the app repo declares no navigation.
+    """
+    if route_url is None:
+        raise ConfigInvalid(
+            "devicefarm.yaml has no navigation.route_url, so routes cannot be opened; "
+            "add a navigation block",
+            {"field": "navigation"},
+        )
+    return route_url.replace("{route}", route)
+
+
 class AndroidNativeAdapter:
     """Reads test IDs from `resource-id` (`<package>:id/<name>`) or `content-desc`.
 
@@ -73,10 +88,4 @@ class AndroidNativeAdapter:
         Raises:
             ConfigInvalid: The app repo has no `navigation.route_url`.
         """
-        if self._route_url is None:
-            raise ConfigInvalid(
-                "devicefarm.yaml has no navigation.route_url, so routes cannot be opened; "
-                "add a navigation block",
-                {"field": "navigation"},
-            )
-        return self._route_url.replace("{route}", route)
+        return fill_route(self._route_url, route)

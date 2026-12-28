@@ -67,7 +67,8 @@ class BuildStore:
                 "use a new build ID",
                 {"build_id": manifest.build_id},
             ) from err
-        apk = target / "app.apk"
+        # The suffix tells the platform adapter what it holds (`.apk`, or a zipped `.app`).
+        apk = target / f"app{output.apk_path.suffix}"
         log = target / "build.log"
         try:
             copied_sha256 = copy_regular(output.apk_path, apk, MAX_APK_BYTES)
