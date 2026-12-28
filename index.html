@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Android Device Farm: real phones for AI agents</title>
-<meta name="description" content="Lease real Android phones to AI agents and get evidence tied to a commit.">
+<title>Android Device Farm: real phones and iOS simulators for AI agents</title>
+<meta name="description" content="Lease real Android phones, and soon iOS simulators, to AI agents and get evidence tied to a commit.">
 <style>
-:root{--bg:#fbfbf9;--fg:#171a18;--mute:#5b625d;--line:#dfe3df;--card:#fff;--accent:#0a7d4f}
-@media (prefers-color-scheme:dark){:root{--bg:#101311;--fg:#e8ebe8;--mute:#9aa39d;--line:#2a302c;--card:#171b18;--accent:#4fd69c}}
+:root{--bg:#e9f0f0;--fg:#004747;--mute:#336c6c;--line:#bfd1d1;--card:#fff;--accent:#004747}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1716;--fg:#fff;--mute:#b1c6c6;--line:#2c3c3b;--card:#1d2524;--accent:#b1c6c6}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.65 system-ui,-apple-system,sans-serif}
 main{max-width:920px;margin:0 auto;padding:0 24px}
@@ -33,6 +33,7 @@ footer{border-top:1px solid var(--line);padding:32px 0 64px;color:var(--mute)}
 <header>
 <h1>Real phones for AI agents, with receipts.</h1>
 <p class="lead">Android Device Farm leases physical phones to agents, builds and installs your app, drives the UI and returns evidence tied to a build ID and a commit SHA.</p>
+<p><a href="#ios">iOS simulator support</a> is in review.</p>
 <a class="button primary" href="https://github.com/mrSamDev/adb-devices">View on GitHub</a>
 <a class="button" href="https://github.com/mrSamDev/adb-devices#readme">Read the docs</a>
 </header>
@@ -55,6 +56,20 @@ footer{border-top:1px solid var(--line);padding:32px 0 64px;color:var(--mute)}
 </div>
 </section>
 
+<section id="ios">
+<h2>iOS simulators (in review)</h2>
+<p>Set <code>app.framework</code> and <code>build.provider</code> to <code>ios-simulator</code>, and the same tools and leases drive booted iOS simulators. You boot the simulator and build the <code>.app</code> yourself.</p>
+<pre>app:
+  framework: ios-simulator
+  package_id: com.example.myapp
+build:
+  provider: ios-simulator
+  timeout_seconds: 120
+  project_file: build/MyApp.app</pre>
+<p><strong>Simulator apps aren't sandboxed from the host.</strong> They run as your macOS user, so build only code you trust, or use a dedicated macOS user or VM.</p>
+<p>There's no Back key, and release doesn't clear the keychain, app group containers or pasteboard. This isn't merged into <code>main</code> yet: see <a href="https://github.com/mrSamDev/adb-devices/pull/20">pull request #20</a> and the <a href="https://github.com/mrSamDev/adb-devices/tree/architect/ios-simulator/samples/ios-simulator">sample app</a>.</p>
+</section>
+
 <section>
 <h2>Small on purpose</h2>
 <p>FastAPI, MCP, SQLite and in-process workers. There's no Redis, no Celery and no cluster to babysit.</p>
@@ -72,7 +87,7 @@ uv sync --all-groups</pre>
 <section>
 <h2>Where it stands</h2>
 <p>It's early. Android is on <code>main</code>, but the real-phone gates haven't been signed off, and Gradle builds need a pinned image you supply.</p>
-<p>iOS simulator support is under review in <a href="https://github.com/mrSamDev/adb-devices/pull/20">pull request #20</a>. It isn't merged yet.</p>
+<p>The <a href="#ios">iOS simulator</a> sign-off checks haven't been run either.</p>
 </section>
 
 <footer>Bring your own phone. Charge it first.</footer>
