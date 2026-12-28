@@ -71,7 +71,7 @@ build:
   provider: ios-simulator
   timeout_seconds: 120
   project_file: build/MyApp.app</pre>
-<p>There's no Back key, and release doesn't clear the keychain, app group containers or pasteboard. Try it with the <a href="https://github.com/mrSamDev/adb-devices/tree/architect/ios-simulator/samples/ios-simulator">sample app</a>.</p>
+<p>There's no Back key, and release doesn't clear the keychain, app group containers or pasteboard. Try it with the <a href="https://github.com/mrSamDev/adb-devices/tree/main/samples/ios-simulator">sample app</a>.</p>
 </section>
 
 <section>
@@ -86,7 +86,7 @@ build:
 cd adb-devices
 uv sync --all-groups</pre>
 <p>Then copy <code>docs/farm.example.toml</code> outside the repo, fill it in and follow the <a href="https://github.com/mrSamDev/adb-devices#getting-it-running">setup notes</a>.</p>
-<p>There are two config files. The farm's own settings are TOML. Your app's repo also needs a <code>devicefarm.yaml</code>, and there's <a href="https://github.com/mrSamDev/adb-devices/tree/architect/ios-simulator#readme">a prompt for that in the README</a>.</p>
+<p>There are two config files. The farm's own settings are TOML. Your app's repo also needs a <code>devicefarm.yaml</code>, and there's <a href="https://github.com/mrSamDev/adb-devices/tree/main#readme">a prompt for that in the README</a>.</p>
 <p>Paste one of these into your coding assistant to write the TOML file.</p>
 <h3>Android</h3>
 <pre class="prompt">Create the farm config for testing my Android app.
@@ -104,7 +104,6 @@ If you can't find a value, ask me. Don't invent one.
 Then tell me which environment variables I need to set.</pre>
 <h3>iOS simulator</h3>
 <pre class="prompt">Create the farm config for testing my iOS app in a simulator.
-Use the architect/ios-simulator branch of adb-devices.
 Read docs/farm.example.toml in the adb-devices repo and write my copy to ~/.config/devicefarm/ios.toml,
 outside every git repository. Use only the keys that file lists.
 
@@ -122,8 +121,8 @@ Then tell me which environment variables I need to set.</pre>
 
 <section>
 <h2>Where it stands</h2>
-<p>It's early. Android is on <code>main</code>, but the real-phone gates haven't been signed off, and Gradle builds need a pinned image you supply.</p>
-<p>Because we run iOS apps in a simulator, agents have access to your files, including your entire codebase. iOS support isn't fully tested yet, and it's still in <a href="https://github.com/mrSamDev/adb-devices/pull/20">pull request #20</a>, not on <code>main</code>.</p>
+<p>It's early. Android and iOS simulator support are on <code>main</code>, but the real-phone gates haven't been signed off, and Gradle builds need a pinned image you supply.</p>
+<p>Because we run iOS apps in a simulator, agents have access to your files, including your entire codebase. iOS support isn't fully tested yet.</p>
 </section>
 
 <footer>Bring your own phone. Charge it first.<br>Made by <a href="https://www.sijosam.in/">Sijo Sam</a>.</footer>
