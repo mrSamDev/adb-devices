@@ -31,4 +31,6 @@ jobs:
               sh -c 'DF_WP=$(echo "$BRANCH" | sed -nE "s#^wp/([0-9]{2})-.*#\1#p; s#^architect/.*#01#p") python3 tools/wp_guard.py "$@"' _
       - run: uv run mypy
       - run: uv run pytest -m "not hardware" --cov --cov-report=term-missing
-      - run: uv run pip-audit
+      # CVE-2026-137940: crash in pillow's ImageMath divide/modulo, which this project never
+      # imports. No fixed release exists yet; drop the flag once pillow ships one.
+      - run: uv run pip-audit --ignore-vuln CVE-2026-137940
