@@ -12,6 +12,11 @@ or VM. **Open decision for the Integrator:** which of these the farm requires.
   looked up; `build.gradle_image` is required for Android only.
 - `clear_data` keeps its copy of the app, and names it in the error, when the reinstall fails.
 
+- `open_uri` approves the app's scheme on the simulator first, because `openurl` otherwise
+  shows an "Open in app?" prompt that `ui.tap` cannot answer. The approval stays on the
+  simulator after release, and relies on an undocumented iOS preference.
+- `samples/ios-simulator/`, a two-screen SwiftUI app.
+
 ## Faked
 - `simctl` and AXe are scripted in every test. `tests/fixtures/ios/` are real recordings with
   identifying values replaced; AXe JSON, `Info.plist` files and the log records in the
@@ -30,7 +35,10 @@ or VM. **Open decision for the Integrator:** which of these the farm requires.
   `launchctl list` for each inspection).
 - The iOS crash rule is unverified against a real crash.
 - A kept `clear_data` copy lives under the temp directory and is not cleaned up automatically.
-- AXe's flags and output were read from source; the binary has not been run.
+- `ui.press_back` fails as intended, but its message tells the caller to check the phone is
+  attached.
+- An agent run on an iOS 18.3 simulator (AXe 2.4.1) exercised install, launch, tap, swipe,
+  type, inspect and deep links. It is not a substitute for the human gate below.
 - Bundle IDs with hyphens are refused (`PackageId`).
 
 ## Check output

@@ -15,6 +15,9 @@ from tests.unit.ios.fakes import UDID
 
 pytestmark = pytest.mark.integration
 
+DOMAIN = "com.apple.launchservices.schemeapproval"
+KEY = "com.apple.CoreSimulator.CoreSimulatorBridge-->myapp"
+
 
 def script(tmp_path: Path, name: str) -> Path:
     """A stand-in tool that prints its argv, then its environment."""
@@ -80,10 +83,15 @@ async def test_nul_bytes_are_refused(tmp_path: Path) -> None:
         (UDID, "launchctl", "list", "x"),
         (UDID, "log", "erase"),
         ("-w", "log", "show"),
+        (UDID, "defaults", "read", DOMAIN),
+        (UDID, "defaults", "write", "com.apple.springboard", KEY, "-string", "a.b"),
+        (UDID, "defaults", "write", DOMAIN, "OtherKey", "-string", "a.b"),
+        (UDID, "defaults", "write", DOMAIN, KEY, "-bool", "true"),
+        (UDID, "defaults", "write", DOMAIN, KEY, "-string", "a.b", "extra"),
         (),
     ],
 )
-async def test_spawn_runs_only_the_two_forms_the_farm_uses(
+async def test_spawn_runs_only_the_forms_the_farm_uses(
     tmp_path: Path, args: tuple[str, ...]
 ) -> None:
     runner = SubprocessSimulatorRunner(script(tmp_path, "xcrun"), None, {})
@@ -91,7 +99,14 @@ async def test_spawn_runs_only_the_two_forms_the_farm_uses(
         await runner.run(SimulatorCommand(SimctlOperation.SPAWN, args, UDID))
 
 
-@pytest.mark.parametrize("args", [("launchctl", "list"), ("log", "show", "--style", "ndjson")])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("launchctl", "list"),
+        ("log", "show", "--style", "ndjson"),
+        ("defaults", "write", DOMAIN, KEY, "-string", "com.example.app"),
+    ],
+)
 async def test_allowed_spawn_forms_run(tmp_path: Path, args: tuple[str, ...]) -> None:
     runner = SubprocessSimulatorRunner(script(tmp_path, "xcrun"), None, {})
     out = await runner.run(SimulatorCommand(SimctlOperation.SPAWN, (UDID, *args), UDID))

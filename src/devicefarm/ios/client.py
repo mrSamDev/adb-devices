@@ -45,6 +45,8 @@ from devicefarm.ios.parsers import (
     render_ui_xml,
 )
 from devicefarm.ios.runner import (
+    SCHEME_APPROVAL_DOMAIN,
+    SCHEME_APPROVAL_KEY_PREFIX,
     AxeOperation,
     SimctlOperation,
     SimulatorCommand,
@@ -300,7 +302,8 @@ class SimulatorClient:
         """Open `uri` if `package_id` registers its scheme.
 
         `simctl openurl` cannot name the receiving app, so without the check `https://` would
-        open Safari.
+        open Safari. iOS also asks "Open in <app>?" the first time, and the session cannot
+        answer a system prompt, so the scheme is approved for the app beforehand.
         """
         _APP_URI.validate_python(uri)
         app = await self._app_path(serial, package_id)
@@ -317,6 +320,9 @@ class SimulatorClient:
                 "CFBundleURLTypes or fix navigation.route_url",
                 {"serial": serial, "package_id": package_id},
             )
+        approval = f"{SCHEME_APPROVAL_KEY_PREFIX}{scheme}"
+        write = ("defaults", "write", SCHEME_APPROVAL_DOMAIN, approval, "-string", package_id)
+        await self._simctl(SimctlOperation.SPAWN, serial, *write)
         await self._simctl(SimctlOperation.OPENURL, serial, uri)
 
     async def screencap(self, serial: AdbSerial) -> bytes:

@@ -16,6 +16,11 @@ from devicefarm.contracts.ids import AdbSerial
 # simctl would inject them into the app under test.
 _ENV_ALLOWED: Final = frozenset({"PATH", "HOME", "TMPDIR", "DEVELOPER_DIR"})
 
+# Where iOS records which app may be opened through a URL scheme without asking. The key names
+# the requester, which for `simctl openurl` is CoreSimulatorBridge, and then the scheme.
+SCHEME_APPROVAL_DOMAIN: Final = "com.apple.launchservices.schemeapproval"
+SCHEME_APPROVAL_KEY_PREFIX: Final = "com.apple.CoreSimulator.CoreSimulatorBridge-->"
+
 
 class SimctlOperation(StrEnum):
     """The `simctl` subcommands the farm may run, and no others."""
@@ -91,7 +96,9 @@ class SubprocessSimulatorRunner:
         if any("\x00" in item for item in command.args):
             raise AdbCommandFailed("simulator arguments must not contain NUL bytes", details)
         if command.operation is SimctlOperation.SPAWN and not _allowed_spawn(command):
-            raise AdbCommandFailed("spawn runs only `log show` and `launchctl list`", details)
+            raise AdbCommandFailed(
+                "spawn runs only `log show`, `launchctl list` and the URL scheme approval", details
+            )
         prefix: tuple[str, ...]
         if isinstance(command.operation, SimctlOperation):
             tool, prefix = "simctl", (str(self._xcrun_path), "simctl")
@@ -119,5 +126,10 @@ def _allowed_spawn(command: SimulatorCommand) -> bool:
     # `spawn` runs any program inside the simulator, and its own options precede the device.
     if command.args[:1] != (command.udid,):
         return False
-    program = command.args[1:]
-    return program == ("launchctl", "list") or program[:2] == ("log", "show")
+    match command.args[1:]:
+        case ("launchctl", "list") | ("log", "show", *_):
+            return True
+        case ("defaults", "write", domain, key, "-string", _):
+            return domain == SCHEME_APPROVAL_DOMAIN and key.startswith(SCHEME_APPROVAL_KEY_PREFIX)
+        case _:
+            return False

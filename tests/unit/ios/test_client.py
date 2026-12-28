@@ -437,9 +437,18 @@ async def test_an_unusable_container_path_is_refused(out: str) -> None:
 
 async def test_open_uri_needs_a_registered_scheme(tmp_path: Path) -> None:
     app = installed_app(tmp_path, ["MyApp"])
-    sim, runner = client(str(app), "", str(app))
+    sim, runner = client(str(app), "", "", str(app))
     await sim.open_uri(UDID, "myapp://home", APP)
-    assert runner.argv[-1] == ("openurl", UDID, "myapp://home")
+    approval = (
+        "com.apple.launchservices.schemeapproval",
+        "com.apple.CoreSimulator.CoreSimulatorBridge-->myapp",
+        "-string",
+        APP,
+    )
+    assert runner.argv[1:] == [
+        ("spawn", UDID, "defaults", "write", *approval),
+        ("openurl", UDID, "myapp://home"),
+    ]
     with pytest.raises(AdbCommandFailed, match="does not register"):
         await sim.open_uri(UDID, "https://example.com", APP)
     assert [c.operation.value for c in runner.commands].count("openurl") == 1
