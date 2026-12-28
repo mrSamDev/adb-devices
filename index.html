@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Android Device Farm: real phones for AI agents</title>
+<meta name="description" content="Lease real Android phones to AI agents and get evidence tied to a commit.">
+<style>
+:root{--bg:#fbfbf9;--fg:#171a18;--mute:#5b625d;--line:#dfe3df;--card:#fff;--accent:#0a7d4f}
+@media (prefers-color-scheme:dark){:root{--bg:#101311;--fg:#e8ebe8;--mute:#9aa39d;--line:#2a302c;--card:#171b18;--accent:#4fd69c}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.65 system-ui,-apple-system,sans-serif}
+main{max-width:920px;margin:0 auto;padding:0 24px}
+header{padding:88px 0 56px}
+h1{font-size:clamp(2.2rem,6vw,3.6rem);line-height:1.08;letter-spacing:-.03em;margin:0 0 20px}
+h2{font-size:1.5rem;letter-spacing:-.01em;margin:0 0 12px}
+h3{font-size:1rem;margin:0 0 6px;font-family:ui-monospace,Menlo,monospace;color:var(--accent)}
+p{margin:0 0 14px;max-width:66ch}
+.lead{font-size:1.25rem;color:var(--mute)}
+a{color:var(--accent)}
+.button{display:inline-block;margin:12px 12px 0 0;padding:11px 20px;border:1px solid var(--accent);border-radius:8px;text-decoration:none;font-weight:600}
+.button.primary{background:var(--accent);color:var(--bg)}
+section{padding:44px 0;border-top:1px solid var(--line)}
+.grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));margin-top:20px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px}
+.card p{margin:0;color:var(--mute)}
+pre{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;overflow-x:auto;font:14px/1.6 ui-monospace,Menlo,monospace}
+footer{border-top:1px solid var(--line);padding:32px 0 64px;color:var(--mute)}
+</style>
+</head>
+<body>
+<main>
+<header>
+<h1>Real phones for AI agents, with receipts.</h1>
+<p class="lead">Android Device Farm leases physical phones to agents, builds and installs your app, drives the UI and returns evidence tied to a build ID and a commit SHA.</p>
+<a class="button primary" href="https://github.com/mrSamDev/adb-devices">View on GitHub</a>
+<a class="button" href="https://github.com/mrSamDev/adb-devices#readme">Read the docs</a>
+</header>
+
+<section>
+<h2>"Works on my machine" isn't evidence</h2>
+<p>An agent can say it fixed your layout bug. The farm makes it show the screen, from a real phone, running the commit in question.</p>
+<p>There's no model inside. It's plain infrastructure that says yes or no and shows its work.</p>
+</section>
+
+<section>
+<h2>What an agent can do</h2>
+<p>It talks to the farm through MCP tools, or you can use the REST API. Neither accepts a raw shell or ADB command.</p>
+<div class="grid">
+<div class="card"><h3>device.*</h3><p>Reserve a phone, keep the lease alive and hand it back.</p></div>
+<div class="card"><h3>app.*</h3><p>Build a commit, install it, launch, stop and reset.</p></div>
+<div class="card"><h3>ui.*</h3><p>Open deep links, tap, swipe, type and wait. Target test IDs, not guessed pixels.</p></div>
+<div class="card"><h3>diag.*</h3><p>Pull redacted logs and check for crashes.</p></div>
+<div class="card"><h3>evidence.*</h3><p>Compare before and after screenshots to see what changed.</p></div>
+</div>
+</section>
+
+<section>
+<h2>Small on purpose</h2>
+<p>FastAPI, MCP, SQLite and in-process workers. There's no Redis, no Celery and no cluster to babysit.</p>
+<p>Leases keep agents out of each other's sessions. Releasing a phone clears the app's state, so the next tenant doesn't inherit your mess.</p>
+</section>
+
+<section>
+<h2>Try it</h2>
+<pre>git clone https://github.com/mrSamDev/adb-devices
+cd adb-devices
+uv sync --all-groups</pre>
+<p>Then copy <code>docs/farm.example.toml</code> outside the repo, fill it in and follow the <a href="https://github.com/mrSamDev/adb-devices#getting-it-running">setup notes</a>.</p>
+</section>
+
+<section>
+<h2>Where it stands</h2>
+<p>It's early. Android is on <code>main</code>, but the real-phone gates haven't been signed off, and Gradle builds need a pinned image you supply.</p>
+<p>iOS simulator support is under review in <a href="https://github.com/mrSamDev/adb-devices/pull/20">pull request #20</a>. It isn't merged yet.</p>
+</section>
+
+<footer>Bring your own phone. Charge it first.</footer>
+</main>
+</body>
+</html>
