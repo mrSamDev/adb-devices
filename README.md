@@ -1,6 +1,8 @@
 # Android Device Farm
 
-This farm leases real Android phones to AI agents. It builds and installs apps, drives the UI, and returns evidence tied to a build ID and a commit SHA.
+[Project site](https://mrsamdev.github.io/adb-devices/)
+
+This farm leases real Android phones and iOS simulators to AI agents. It builds and installs apps, drives the UI, and returns evidence tied to a build ID and a commit SHA.
 
 It's infrastructure, not an agent. There's no model inside and it has no opinion about your app. It says yes or no, then shows its work.
 
