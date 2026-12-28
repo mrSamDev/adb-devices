@@ -7,7 +7,8 @@ data_dir = "/Users/you/.devicefarm"
 # The one caller this process acts for. It owns every session the tools reserve.
 caller = "claude-code"
 
-# The app repo's devicefarm.yaml (framework: android-native for now).
+# The app repo's devicefarm.yaml. Its app.framework picks the platform (android-native or
+# ios-simulator); use a separate data_dir per platform.
 repo_config = "/path/to/app/devicefarm.yaml"
 
 [tokens]
@@ -17,7 +18,8 @@ claude-code = "env:DF_TOKEN_CLAUDE_CODE"
 [build]
 # Existing directory, mode 0700, that holds the worktrees builds may read.
 worktree_root = "/Users/you/.devicefarm-worktrees"
-# Pinned by digest; a tag is refused. See docker/gradle/README.md.
+# Android only (leave out for ios-simulator). Pinned by digest; a tag is refused.
+# See docker/gradle/README.md.
 gradle_image = "localhost:5000/df-gradle@sha256:REPLACE_WITH_DIGEST"
 # docker_bin = "docker"
 # container_user = "1000:1000"

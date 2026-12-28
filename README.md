@@ -45,7 +45,7 @@ Each app carries a `devicefarm.yaml` with an `app` block (framework and package 
 Secrets are never literals, only `env:NAME` references resolved when used. The full schema
 with an example is in [docs/PLAN.md](docs/PLAN.md).
 
-Build providers registered today are `prebuilt` and `android-native`. MAUI, React Native
+Build providers registered today are `prebuilt`, `android-native` and `ios-simulator`. MAUI, React Native
 and Flutter are in the plan, not in the code.
 A MAUI (or any other) app that is already built can be tried through the `prebuilt` provider:
 point `build.project_file` at the APK and describe the app as `android-native`.
@@ -55,6 +55,34 @@ Gradle builds start cold in a fresh container, which is the usual cause of build
 between builds; read the trade-offs in [docker/gradle/README.md](docker/gradle/README.md)
 first, because one build can then affect the next.
 
+
+## iOS simulators
+
+Set `app.framework: ios-simulator` (and `build.provider: ios-simulator`) in the app's
+`devicefarm.yaml`. The same commands, tools and leases then drive booted simulators. Nothing
+here has been run against a real simulator app yet.
+
+**Simulator apps are not sandboxed from the host.** They run as the farm's macOS user: they
+can read that user's files and can run `simctl` against simulators the session has not leased.
+Build only worktrees you trust, or run the farm as a dedicated macOS user or in a VM. Whether
+that is enough is an open decision for the Integrator.
+
+- Needs Xcode (`xcrun simctl`). Input and UI inspection also need
+  [AXe](https://github.com/cameroncooke/AXe) (GPL-3.0, run as a separate process):
+  `brew install cameroncooke/axe/axe`.
+- Boot the simulator yourself; the farm does not. One process serves one platform, so give
+  each platform its own `data_dir`; the farm refuses one the other platform has used.
+  `build.gradle_image` is not needed.
+- Builds are prebuilt simulator `.app` directories named by `build.project_file`; the farm
+  does not run `xcodebuild`.
+- No BACK key and no size or density override. `open_uri` needs the app to register the
+  scheme. Bundle IDs with hyphens are refused.
+- A release reinstalls the app, which drops its data container only. Keychain items, app group
+  containers, the pasteboard and other device-wide state survive, so use simulators dedicated
+  to the farm.
+- A deep link may be delivered to another installed app that registers the same scheme.
+- Android's typing limits apply too: `%` and non-ASCII text are refused.
+- Gestures and inspection start extra host processes, so they are slower than one command.
 
 ## Getting it running
 

@@ -6,14 +6,13 @@ import argparse
 import asyncio
 import logging
 import os
-import shutil
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
 import structlog
 
-from devicefarm.contracts.errors import ConfigInvalid, DeviceFarmError
+from devicefarm.contracts.errors import DeviceFarmError
 from devicefarm.farm import load_farm_settings, run_mcp
 from devicefarm.serve import require_loopback, run_http
 
@@ -53,13 +52,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if arguments.command == "serve":
             require_loopback(arguments.host)
         settings = load_farm_settings(arguments.config)
-        adb = shutil.which("adb")
-        if adb is None:
-            raise ConfigInvalid("adb is not on PATH; install platform-tools", {"tool": "adb"})
         if arguments.command == "serve":
-            asyncio.run(run_http(settings, os.environ, Path(adb), arguments.host, arguments.port))
+            asyncio.run(run_http(settings, os.environ, arguments.host, arguments.port))
         else:
-            asyncio.run(run_mcp(settings, os.environ, Path(adb)))
+            asyncio.run(run_mcp(settings, os.environ))
     except DeviceFarmError as err:
         sys.stderr.write(f"devicefarm: {err}\n")
         return 2

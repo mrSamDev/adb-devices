@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import sqlite3
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta, timezone
@@ -14,7 +15,13 @@ from pydantic import ValidationError
 from devicefarm.contracts.errors import DeviceUnavailable
 from devicefarm.contracts.ids import DeviceId, SessionId
 from devicefarm.contracts.models import Lease
-from devicefarm.contracts.states import DeviceHealth, DeviceStatus, JobState, SessionState
+from devicefarm.contracts.states import (
+    DeviceHealth,
+    DeviceStatus,
+    Framework,
+    JobState,
+    SessionState,
+)
 from devicefarm.db import connection
 from devicefarm.db.connection import migrate, open_database
 from devicefarm.db.leases import acquire_lease
@@ -78,7 +85,7 @@ async def test_migrate_creates_plan_tables_in_wal_mode(db: aiosqlite.Connection)
 async def test_migrate_is_idempotent(db: aiosqlite.Connection) -> None:
     assert await migrate(db) == len(MIGRATIONS)
     async with db.execute("SELECT version FROM schema_migrations") as cur:
-        assert await cur.fetchall() == [(1,), (2,), (3,)]
+        assert await cur.fetchall() == [(1,), (2,), (3,), (4,)]
 
 
 async def test_failed_migration_rolls_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -261,7 +268,7 @@ async def test_job_owner_migration_tags_existing_jobs_and_keeps_them(tmp_path: P
     )
     await conn.commit()
 
-    assert await migrate(conn) == 3
+    assert await migrate(conn) == len(MIGRATIONS)
 
     async with conn.execute("SELECT id, state, owner, payload_json FROM jobs") as cur:
         assert await cur.fetchall() == [("j1", "queued", "~unowned", None)]
@@ -286,3 +293,68 @@ async def test_jobs_by_owner_index_exists(db: aiosqlite.Connection) -> None:
         "SELECT tbl_name FROM sqlite_master WHERE type = 'index' AND name = 'jobs_by_owner'"
     ) as cur:
         assert await cur.fetchall() == [("jobs",)]
+
+
+async def _add_build(conn: aiosqlite.Connection, build_id: str, framework: str) -> None:
+    await conn.execute(
+        "INSERT INTO jobs (id, kind, state, created_at, owner) VALUES"
+        " (?, 'build', 'succeeded', '2026-12-04T09:00:00+00:00', 'alice')",
+        (f"job-{build_id}",),
+    )
+    await conn.execute(
+        "INSERT INTO builds (id, job_id, framework, commit_sha, worktree, package_id, apk_path,"
+        " apk_sha256, manifest_json, created_at) VALUES (?, ?, ?, 'abc1234', '/synth/tree',"
+        " 'com.example.app', '/synth/app.apk', 'f00d', '{}', '2026-12-04T09:00:00+00:00')",
+        (build_id, f"job-{build_id}", framework),
+    )
+
+
+async def _add_artifact(conn: aiosqlite.Connection, artifact_id: str, build_id: str) -> None:
+    await conn.execute(
+        "INSERT INTO artifacts (id, kind, media_type, path, sha256, size_bytes, build_id,"
+        " commit_sha, created_at) VALUES (?, 'apk', 'application/zip', ?, 'f00d', 1, ?,"
+        " 'abc1234', '2026-12-04T09:00:00+00:00')",
+        (artifact_id, f"/synth/{artifact_id}", build_id),
+    )
+
+
+async def test_framework_check_constraint_equals_the_enum(db: aiosqlite.Connection) -> None:
+    async with db.execute("SELECT sql FROM sqlite_master WHERE name = 'builds'") as cur:
+        row = await cur.fetchone()
+    assert row is not None
+    listed = re.search(r"framework IN\s*\(([^)]*)\)", row[0])
+    assert listed is not None
+    assert set(re.findall(r"'([^']*)'", listed[1])) == {f.value for f in Framework}
+
+
+async def test_framework_migration_keeps_builds_and_their_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = await open_database(tmp_path / "farm.db")
+    try:
+        with monkeypatch.context() as patched:
+            patched.setattr(connection, "MIGRATIONS", MIGRATIONS[:3])
+            await migrate(conn)
+        await _add_build(conn, "b1", "prebuilt")
+        await _add_artifact(conn, "a1", "b1")
+        await conn.commit()
+        async with conn.execute("SELECT * FROM builds") as cur:
+            before = await cur.fetchall()
+
+        assert await migrate(conn) == len(MIGRATIONS)
+
+        async with conn.execute("SELECT * FROM builds") as cur:
+            assert await cur.fetchall() == before
+        async with conn.execute("SELECT id, build_id FROM artifacts") as cur:
+            assert await cur.fetchall() == [("a1", "b1")]
+        async with conn.execute("PRAGMA foreign_key_check") as cur:
+            assert await cur.fetchall() == []
+        async with conn.execute("SELECT name FROM sqlite_temp_master") as cur:
+            assert await cur.fetchall() == []
+        await _add_build(conn, "b2", "ios-simulator")
+        await conn.commit()
+        # Enforcement must be back to normal once the migration has committed.
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+            await _add_artifact(conn, "a2", "no-such-build")
+    finally:
+        await conn.close()

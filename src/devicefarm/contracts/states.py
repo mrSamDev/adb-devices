@@ -62,6 +62,7 @@ class Framework(StrEnum):
     REACT_NATIVE = "react-native"
     FLUTTER = "flutter"
     PREBUILT = "prebuilt"
+    IOS_SIMULATOR = "ios-simulator"
 
 
 class ArtifactKind(StrEnum):

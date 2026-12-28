@@ -91,3 +91,29 @@ def test_event_line_length_is_capped() -> None:
     line = "12-04 10:15:03.871  4120  4120 E AndroidRuntime: FATAL EXCEPTION: " + "x" * 10_000
     (event,) = detect_crashes(line, Framework.ANDROID_NATIVE)
     assert len(event.line) <= MAX_EVENT_LINE_CHARS
+
+
+# Synthetic lines: the real Objective-C exception text has not been recorded.
+_IOS_FATAL = "*** Terminating app due to uncaught exception 'NSRangeException'"
+
+
+@pytest.mark.parametrize("level", ["I", "E", "F"])
+def test_ios_uncaught_exception_is_a_crash(level: str) -> None:
+    line = f"12-28 13:03:36.717 100 200 {level} CoreFoundation: {_IOS_FATAL}"
+    events = detect_crashes(line, Framework.IOS_SIMULATOR)
+    assert [e.kind for e in events] == [CrashKind.CRASH]
+
+
+@pytest.mark.parametrize(
+    ("record", "framework"),
+    [
+        (f"D CoreFoundation: {_IOS_FATAL}", Framework.IOS_SIMULATOR),
+        (f"E MyApp: {_IOS_FATAL}", Framework.IOS_SIMULATOR),
+        (f"E CoreFoundation: saw {_IOS_FATAL}", Framework.IOS_SIMULATOR),
+        (f"E CoreFoundation: {_IOS_FATAL}", Framework.ANDROID_NATIVE),
+    ],
+)
+def test_ios_crash_rule_needs_its_level_tag_start_and_framework(
+    record: str, framework: Framework
+) -> None:
+    assert detect_crashes(f"12-28 13:03:36.717 100 200 {record}", framework) == []

@@ -28,6 +28,7 @@
     "14": {"name": "hardening", "owns": ["src/devicefarm/recovery/", "tests/fault/"]},
     "15": {"name": "react-native", "owns": ["src/devicefarm/providers/react_native/", "src/devicefarm/adapters/react_native/", "samples/react-native/"]},
     "16": {"name": "flutter", "owns": ["src/devicefarm/providers/flutter/", "src/devicefarm/adapters/flutter/", "samples/flutter/"]},
+    "18": {"name": "ios-simulator", "owns": ["src/devicefarm/ios/"]},
     "17": {"name": "release", "owns": ["README.md", "LICENSE", "CONTRIBUTING.md", "SECURITY.md", "docs/", ".github/"]}
   }
 }

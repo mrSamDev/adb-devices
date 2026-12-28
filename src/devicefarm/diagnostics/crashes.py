@@ -73,6 +73,15 @@ _BY_FRAMEWORK: Final[dict[Framework, tuple[_Rule, ...]]] = {
     Framework.FLUTTER: (
         _rule(CrashKind.CRASH, "E", "flutter", r"\[ERROR:[^\]\n]{0,200}\] Unhandled Exception"),
     ),
+    # Unverified (needs hardware): the level is unknown, so any non-debug one counts.
+    Framework.IOS_SIMULATOR: (
+        _rule(
+            CrashKind.CRASH,
+            "IEF",
+            "CoreFoundation",
+            r"\*\*\* Terminating app due to uncaught exception",
+        ),
+    ),
 }
 
 
