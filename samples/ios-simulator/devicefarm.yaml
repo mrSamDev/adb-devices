@@ -1,0 +1,10 @@
+app:
+  framework: ios-simulator
+  package_id: dev.devicefarm.sample
+build:
+  provider: ios-simulator
+  timeout_seconds: 120
+  project_file: build/SampleApp.app
+navigation:
+  route_url: "dfsample://route/{route}"
+  paths_dir: paths
