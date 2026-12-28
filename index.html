@@ -28,6 +28,9 @@ section{padding:44px 0;border-top:1px solid var(--line)}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px}
 .card p{margin:0;color:var(--mute)}
 pre{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;overflow-x:auto;font:14px/1.6 ui-monospace,Menlo,monospace}
+pre.prompt{white-space:pre-wrap}
+section h3{margin-top:20px}
+section .card h3{margin-top:0}
 footer{border-top:1px solid var(--line);padding:32px 0 64px;color:var(--mute)}
 </style>
 </head>
@@ -83,6 +86,38 @@ build:
 cd adb-devices
 uv sync --all-groups</pre>
 <p>Then copy <code>docs/farm.example.toml</code> outside the repo, fill it in and follow the <a href="https://github.com/mrSamDev/adb-devices#getting-it-running">setup notes</a>.</p>
+<p>There are two config files. The farm's own settings are TOML. Your app's repo also needs a <code>devicefarm.yaml</code>, and there's <a href="https://github.com/mrSamDev/adb-devices/tree/architect/ios-simulator#readme">a prompt for that in the README</a>.</p>
+<p>Paste one of these into your coding assistant to write the TOML file.</p>
+<h3>Android</h3>
+<pre class="prompt">Create the farm config for testing my Android app.
+Read docs/farm.example.toml in the adb-devices repo and write my copy to ~/.config/devicefarm/android.toml,
+outside every git repository. Use only the keys that file lists.
+
+- Ask me for the absolute path of my app's devicefarm.yaml (repo_config).
+- data_dir and worktree_root: absolute paths outside every git worktree.
+  Create both directories with mode 0700.
+- caller is claude-code. In [tokens] keep the env:DF_TOKEN_CLAUDE_CODE reference.
+  Never write a token value into the file.
+- [build] gradle_image must be pinned by digest. See docker/gradle/README.md.
+
+If you can't find a value, ask me. Don't invent one.
+Then tell me which environment variables I need to set.</pre>
+<h3>iOS simulator</h3>
+<pre class="prompt">Create the farm config for testing my iOS app in a simulator.
+Use the architect/ios-simulator branch of adb-devices.
+Read docs/farm.example.toml in the adb-devices repo and write my copy to ~/.config/devicefarm/ios.toml,
+outside every git repository. Use only the keys that file lists.
+
+- Ask me for the absolute path of my app's devicefarm.yaml (repo_config).
+- data_dir and worktree_root: absolute paths outside every git worktree.
+  Create both directories with mode 0700.
+- caller is claude-code. In [tokens] keep the env:DF_TOKEN_CLAUDE_CODE reference.
+  Never write a token value into the file.
+- Leave out gradle_image and the other Docker settings.
+- Use a data_dir that no Android farm has used.
+
+If you can't find a value, ask me. Don't invent one.
+Then tell me which environment variables I need to set.</pre>
 </section>
 
 <section>
